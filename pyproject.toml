@@ -36,6 +36,7 @@ keywords = [
 test = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21.0",
+    "pytest-cov>=6.0",
     "respx>=0.20.0",
 ]
 
@@ -50,9 +51,21 @@ Issues = "https://github.com/MadOne/weishaupt_webif_api/issues"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+addopts = "--cov=weishaupt_webif_api --cov-report=term-missing"
 python_files = "test_*.py"
 filterwarnings = [
     "ignore::DeprecationWarning",
+]
+
+[tool.coverage.run]
+source = ["weishaupt_webif_api"]
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
 ]
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -57,6 +57,17 @@ def _normalize_raw_value(raw_value: str) -> str | None:
     return match.group(1) if match else cleaned
 
 
+def _find_tags(
+    soup: BeautifulSoup | Tag,
+    name: str,
+    *,
+    class_: str | None = None,
+) -> list[Tag]:
+    """Return matching Tag elements from a BeautifulSoup tree."""
+    found = soup.find_all(name, class_=class_) if class_ else soup.find_all(name)
+    return [el for el in found if isinstance(el, Tag)]
+
+
 class CommunicationStats(TypedDict):
     """Typed communication statistics for a WebifConnection."""
 
@@ -559,10 +570,7 @@ class WebifConnection:
             features="html.parser",
         )
 
-        for link in soup.find_all("a"):
-            if not isinstance(link, Tag):
-                continue
-
+        for link in _find_tags(soup, "a"):
             href = str(link.get("href", ""))
 
             if "settings_export.html?stack=" not in href:
@@ -611,10 +619,7 @@ class WebifConnection:
 
         codes: dict[str, str] = {}
 
-        for link in soup.find_all("a"):
-            if not isinstance(link, Tag):
-                continue
-
+        for link in _find_tags(soup, "a"):
             h5 = link.find("h5")
             href = str(link.get("href", ""))
 
@@ -818,9 +823,7 @@ class WebifConnection:
             features="html.parser",
         )
 
-        cols = [
-            col for col in soup.find_all("div", class_="col-3") if isinstance(col, Tag)
-        ]
+        cols = _find_tags(soup, "div", class_="col-3")
 
         if len(cols) < MIN_DATA_COLUMNS:
             self._stats["integrity_failures"] += 1
@@ -1026,17 +1029,11 @@ class WebifConnection:
 
     def _get_values(self, soup: Tag) -> dict[str, str | None]:
         """Parse and normalize parameter names and values from HTML."""
-        soup_links = soup.find_all(
-            name="div",
-            class_="nav-link browseobj",
-        )
+        soup_links = _find_tags(soup, "div", class_="nav-link browseobj")
 
         values: dict[str, str | None] = {}
 
         for item in soup_links:
-            if not isinstance(item, Tag):
-                continue
-
             h5_tag = item.find("h5")
 
             if not h5_tag or not h5_tag.text:

@@ -1,6 +1,8 @@
 """Tests for the Weishaupt WebIF API module."""
 
 import asyncio
+import importlib
+import importlib.metadata
 import json
 import re
 import time
@@ -11,6 +13,7 @@ import httpx
 import pytest
 import respx
 
+import weishaupt_webif_api._version as version_mod
 from weishaupt_webif_api import (
     WEBIF_CATEGORY_MAP,
     WEBIF_KEY_MAP,
@@ -37,15 +40,21 @@ if TYPE_CHECKING:
 
 _STACK_ID = "F9AF"
 _INFO_HEADER = INFO_HEADER.format(token=_STACK_ID)
+_HK1_CODE = f"0C000C1900000000000000{_STACK_ID}020003000401"
 _WP_CODE = f"0C000C2200000000000000{_STACK_ID}020003000401"
+_WEZ_CODE = f"0C000C2300000000000000{_STACK_ID}020003000401"
 _STAT_CODE = f"0C000C2700000000000000{_STACK_ID}020003000401"
 _OVERVIEW_HTML = (
     f'<html><a href="/settings_export.html?stack={_INFO_HEADER}">Info</a></html>'
 )
 _DISCOVERY_HTML = (
     "<html>"
+    f'<a href="/settings_export.html?stack={_INFO_HEADER},{_HK1_CODE}">'
+    "<h5>Heizkreis 1</h5></a>"
     f'<a href="/settings_export.html?stack={_INFO_HEADER},{_WP_CODE}">'
     "<h5>Wärmepumpe</h5></a>"
+    f'<a href="/settings_export.html?stack={_INFO_HEADER},{_WEZ_CODE}">'
+    "<h5>2. WEZ</h5></a>"
     f'<a href="/settings_export.html?stack={_INFO_HEADER},{_STAT_CODE}">'
     "<h5>Statistik</h5></a>"
     "</html>"
@@ -60,7 +69,8 @@ def test_const_heating_circuit_mappings() -> None:
         assert NAV_LABEL_TO_CATEGORY[f"Heizkreis {idx}"] == f"Heizkreis{idx}"
 
 
-def test_public_exports_and_version_sync(api: WebifConnection) -> None:
+@pytest.mark.asyncio
+async def test_public_exports_and_version_sync(api: WebifConnection) -> None:
     """Top-level exports and User-Agent stay synchronized with package version."""
     assert __version__ == "0.1.5"
     user_agent = api._headers["User-Agent"]  # noqa: SLF001
@@ -77,7 +87,7 @@ async def test_update_selective_success(
     api: WebifConnection,
     load_fixture: Callable[[str], str],
 ) -> None:
-    """Test fetching only a specific normalized category using an HTML fixture."""
+    """Test autodetect, discovery, and selective polling of a normalized category."""
     mock_html = load_fixture("info_statistik.html")
 
     async with respx.mock:
@@ -97,8 +107,9 @@ async def test_update_selective_success(
         data = await api.update_all(["statistics"])
 
         assert route.called
-        assert "statistics" in data
-        assert len(data["statistics"]) > 0
+        assert set(data) == {"statistics"}
+        assert len(data["statistics"]) == 12  # noqa: PLR2004
+        assert api.get_value("statistics", "electrical_energy_day") == "0.423"
         assert "heat_pump" not in data
 
 
@@ -107,19 +118,27 @@ async def test_update_all_none_polls_only_discovered_categories(
     api: WebifConnection,
     load_fixture: Callable[[str], str],
 ) -> None:
-    """When categories is None, poll only discovered stack codes."""
+    """When categories is None, poll only discovered categories and never ',None'."""
+    hk1_html = load_fixture("info_hk1.html")
     wp_html = load_fixture("info_wp.html")
+    wez_html = load_fixture("info_2wez.html")
     stat_html = load_fixture("info_statistik.html")
 
-    async with respx.mock:
+    async with respx.mock as router:
         respx.get(
             "http://10.10.1.225/settings_export.html",
             params={"stack": _INFO_HEADER},
         ).mock(
             return_value=httpx.Response(200, text=_DISCOVERY_HTML),
         )
+        hk1_route = respx.get(url__regex=re.compile(r".*0C000C19.*")).mock(
+            return_value=httpx.Response(200, text=hk1_html),
+        )
         wp_route = respx.get(url__regex=re.compile(r".*0C000C22.*")).mock(
             return_value=httpx.Response(200, text=wp_html),
+        )
+        wez_route = respx.get(url__regex=re.compile(r".*0C000C23.*")).mock(
+            return_value=httpx.Response(200, text=wez_html),
         )
         stat_route = respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(
             return_value=httpx.Response(200, text=stat_html),
@@ -130,9 +149,17 @@ async def test_update_all_none_polls_only_discovered_categories(
 
         data = await api.update_all()
 
+        assert hk1_route.call_count == 1
         assert wp_route.call_count == 1
+        assert wez_route.call_count == 1
         assert stat_route.call_count == 1
-        assert set(data) == {"heat_pump", "statistics"}
+        assert set(data) == {
+            "heating_circuit1",
+            "heat_pump",
+            "electric_heater",
+            "statistics",
+        }
+        assert all(",None" not in str(call.request.url) for call in router.calls)
 
 
 @pytest.mark.asyncio
@@ -228,18 +255,15 @@ async def test_partial_and_total_failure_do_not_mask_with_stale_data(
             ],
         )
 
-        # Cycle 1: both succeed
         first = await api.update_all(["heat_pump", "statistics"])
         assert set(first) == {"heat_pump", "statistics"}
         assert api.get_value("heat_pump", "flow_temperature") is not None
 
-        # Cycle 2: partial failure (heat_pump fails, statistics succeeds)
         second = await api.update_all(["heat_pump", "statistics"])
         assert set(second) == {"statistics"}
         assert api.get_value("heat_pump", "flow_temperature") is None
         assert api.get_value("statistics", "electrical_energy_day") is not None
 
-        # Cycle 3: total failure on multi-category poll raises and invalidates state
         with pytest.raises(McuResourceError, match="All requested WebIF categories"):
             await api.update_all(["heat_pump", "statistics"])
 
@@ -285,26 +309,75 @@ async def test_consecutive_single_category_integrity_failures_invalidate_discove
 
 @pytest.mark.asyncio
 async def test_persistence_logic(tmp_path: Path) -> None:
-    """Verify that cooldown, token, and stack codes persist to disk."""
-    api = WebifConnection("10.10.1.225", "user", "pass", storage_path=tmp_path)
+    """Verify cooldown_until, token, and stack_codes persist to disk cleanly."""
+    async with WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=0.0,
+        storage_path=tmp_path,
+    ) as conn_writer:
+        conn_writer._cooldown_until = time.monotonic() + 300.0  # noqa: SLF001
+        conn_writer._token = _STACK_ID  # noqa: SLF001
+        conn_writer._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
+        await conn_writer._save_state()  # noqa: SLF001
 
-    api._cooldown_until = time.monotonic() + 300.0  # noqa: SLF001
-    api._token = _STACK_ID  # noqa: SLF001
-    api._stack_codes = {"Statistik": "CODE"}  # noqa: SLF001
-    await api._save_state()  # noqa: SLF001
+    async with WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=0.0,
+        storage_path=tmp_path,
+    ) as conn_reader:
+        assert conn_reader._cooldown_until > time.monotonic() + 298.0  # noqa: SLF001
+        assert conn_reader._cooldown_until <= time.monotonic() + 300.0  # noqa: SLF001
+        assert conn_reader._token == _STACK_ID  # noqa: SLF001
+        assert conn_reader._stack_codes == {"Statistik": _STAT_CODE}  # noqa: SLF001
 
-    api_new = WebifConnection("10.10.1.225", "user", "pass", storage_path=tmp_path)
-    await api_new._load_state()  # noqa: SLF001
-
-    assert api_new._cooldown_until > time.monotonic() + 298.0  # noqa: SLF001
-    assert api_new._cooldown_until <= time.monotonic() + 300.0  # noqa: SLF001
-    assert api_new._token == _STACK_ID  # noqa: SLF001
-    assert api_new._stack_codes == {"Statistik": "CODE"}  # noqa: SLF001
     assert (tmp_path / "lwp_state.json").exists()
 
 
 @pytest.mark.asyncio
-async def test_login_redirection(api: WebifConnection) -> None:
+async def test_login_redirection_recovers_on_retry(
+    api: WebifConnection,
+    load_fixture: Callable[[str], str],
+) -> None:
+    """Successful re-authentication followed by valid HTML returns parsed data."""
+    stat_html = load_fixture("info_statistik.html")
+    api._initialized = True  # noqa: SLF001
+    api._token = _STACK_ID  # noqa: SLF001
+    api._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
+
+    async with respx.mock:
+        respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(
+            side_effect=[
+                httpx.Response(303, headers={"Location": "/login.html"}),
+                httpx.Response(200, text=stat_html),
+            ],
+        )
+        respx.get("http://10.10.1.225/login.html").mock(
+            return_value=httpx.Response(200, text='<html>name="pass"</html>'),
+        )
+        login_post = respx.post("http://10.10.1.225/login.html").mock(
+            return_value=httpx.Response(303, headers={"Location": "/home.html"}),
+        )
+        respx.get("http://10.10.1.225/home.html").mock(
+            return_value=httpx.Response(200),
+        )
+
+        data = await api.update_all(["statistics"])
+
+        assert login_post.called
+        assert "statistics" in data
+        assert data["statistics"]["electrical_energy_day"] == "0.423"
+
+
+@pytest.mark.asyncio
+async def test_login_redirection_repeated_raises_session_expired(
+    api: WebifConnection,
+) -> None:
     """Raise SessionExpiredError when retry after login is still unauthenticated."""
     async with respx.mock:
         respx.get(url__regex=re.compile(r".*settings_export.html.*")).mock(
@@ -321,7 +394,7 @@ async def test_login_redirection(api: WebifConnection) -> None:
         )
 
         with pytest.raises(SessionExpiredError, match="after retry"):
-            await api.update_all(["heating_circuit"])
+            await api.update_all(["heating_circuit1"])
 
         assert login_post.called
         login_headers = login_post.calls[0].request.headers
@@ -329,20 +402,80 @@ async def test_login_redirection(api: WebifConnection) -> None:
         assert login_headers["referer"] == "http://10.10.1.225/login.html"
 
 
+@pytest.mark.parametrize(
+    ("redirect_path", "expected_exc", "match"),
+    [
+        ("/login.html?wrongpassword=1", WeishauptWebifError, "Invalid credentials"),
+        ("/login.html?nocon=1", McuResourceError, "MCU database"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_retry_after_login_maps_timeout_to_domain_error(
-    tmp_path: Path,
+async def test_login_error_redirects(
+    api: WebifConnection,
+    redirect_path: str,
+    expected_exc: type[WeishauptWebifError],
+    match: str,
 ) -> None:
-    """Retry after re-authentication uses the same timeout and cooldown handling."""
-    conn = WebifConnection(
+    """Verify wrongpassword and nocon login redirects raise expected domain errors."""
+    async with respx.mock:
+        respx.post("http://10.10.1.225/login.html").mock(
+            return_value=httpx.Response(303, headers={"Location": redirect_path}),
+        )
+        respx.get(f"http://10.10.1.225{redirect_path}").mock(
+            return_value=httpx.Response(200, text="<html>error</html>"),
+        )
+
+        with pytest.raises(expected_exc, match=match):
+            await api._login()  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        httpx.ConnectTimeout("connect timed out"),
+        httpx.ReadTimeout("read timed out"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_request_timeouts_activate_cooldown_and_increment_stats(
+    tmp_path: Path,
+    exc: httpx.TimeoutException,
+) -> None:
+    """ConnectTimeout and ReadTimeout raise ConnectionTimeoutError with cooldown."""
+    async with WebifConnection(
         "10.10.1.225",
         "user",
         "pass",
         request_delay=0.0,
         cooldown_delay=30.0,
         storage_path=tmp_path,
-    )
-    try:
+    ) as conn:
+        conn._token = _STACK_ID  # noqa: SLF001
+        conn._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
+
+        async with respx.mock:
+            respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(side_effect=exc)
+
+            with pytest.raises(ConnectionTimeoutError):
+                await conn.update_all(["statistics"])
+
+        assert conn.stats["timeouts"] == 1
+        assert conn._cooldown_until > time.monotonic()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_retry_after_login_maps_timeout_to_domain_error(
+    tmp_path: Path,
+) -> None:
+    """Retry after re-authentication uses the same timeout and cooldown handling."""
+    async with WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=30.0,
+        storage_path=tmp_path,
+    ) as conn:
         async with respx.mock:
             respx.get("http://10.10.1.225/settings_export.html").mock(
                 side_effect=[
@@ -363,10 +496,8 @@ async def test_retry_after_login_maps_timeout_to_domain_error(
             with pytest.raises(ConnectionTimeoutError):
                 await conn.update_all(["statistics"])
 
-            assert conn.stats["timeouts"] == 1
-            assert conn._cooldown_until > time.monotonic()  # noqa: SLF001
-    finally:
-        await conn.close()
+        assert conn.stats["timeouts"] == 1
+        assert conn._cooldown_until > time.monotonic()  # noqa: SLF001
 
 
 @pytest.mark.asyncio
@@ -374,15 +505,14 @@ async def test_login_timeout_and_connect_error_set_cooldown(
     tmp_path: Path,
 ) -> None:
     """Login TimeoutException and ConnectError update cooldown and persist state."""
-    timeout_conn = WebifConnection(
+    async with WebifConnection(
         "10.10.1.225",
         "user",
         "pass",
         request_delay=0.0,
         cooldown_delay=25.0,
         storage_path=tmp_path,
-    )
-    try:
+    ) as timeout_conn:
         async with respx.mock:
             respx.post("http://10.10.1.225/login.html").mock(
                 side_effect=httpx.ReadTimeout("login timeout"),
@@ -394,18 +524,15 @@ async def test_login_timeout_and_connect_error_set_cooldown(
         assert timeout_conn._cooldown_until > time.monotonic()  # noqa: SLF001
         saved = json.loads((tmp_path / "lwp_state.json").read_text(encoding="utf-8"))
         assert saved["cooldown_expiry"] > time.time()
-    finally:
-        await timeout_conn.close()
 
-    connect_conn = WebifConnection(
+    async with WebifConnection(
         "10.10.1.225",
         "user",
         "pass",
         request_delay=0.0,
         cooldown_delay=25.0,
         storage_path=tmp_path,
-    )
-    try:
+    ) as connect_conn:
         async with respx.mock:
             respx.post("http://10.10.1.225/login.html").mock(
                 side_effect=httpx.ConnectError("refused"),
@@ -414,8 +541,6 @@ async def test_login_timeout_and_connect_error_set_cooldown(
                 await connect_conn._login()  # noqa: SLF001
 
         assert connect_conn._cooldown_until > time.monotonic()  # noqa: SLF001
-    finally:
-        await connect_conn.close()
 
 
 @pytest.mark.asyncio
@@ -427,15 +552,14 @@ async def test_get_headers_and_initial_request_no_breather_delay(
     sleep_mock = AsyncMock()
     monkeypatch.setattr(asyncio, "sleep", sleep_mock)
 
-    conn = WebifConnection(
+    async with WebifConnection(
         "10.10.1.225",
         "user",
         "pass",
         request_delay=10.0,
         cooldown_delay=0.0,
         storage_path=tmp_path,
-    )
-    try:
+    ) as conn:
         assert conn._last_request_time is None  # noqa: SLF001
         assert "Content-Type" not in conn._headers  # noqa: SLF001
         assert "Origin" not in conn._headers  # noqa: SLF001
@@ -455,8 +579,6 @@ async def test_get_headers_and_initial_request_no_breather_delay(
 
             await conn._request("GET", "/settings_export.html")  # noqa: SLF001
             sleep_mock.assert_awaited_once()
-    finally:
-        await conn.close()
 
 
 @pytest.mark.asyncio
@@ -489,26 +611,36 @@ async def test_save_state_atomic_and_close_resets_stats(
 
 
 @pytest.mark.asyncio
-async def test_stats_increment(api: WebifConnection) -> None:
-    """Verify that stats increment correctly on integrity failure."""
-    mock_html = "<html>" + '<div class="col-3"></div>' * 6 + "</html>"
+async def test_stats_increment(
+    api: WebifConnection,
+    load_fixture: Callable[[str], str],
+) -> None:
+    """Verify stats increment accurately across success and integrity failure."""
+    stat_html = load_fixture("info_statistik.html")
+    empty_html = "<html>" + '<div class="col-3"></div>' * 6 + "</html>"
 
     api._initialized = True  # noqa: SLF001
     api._token = _STACK_ID  # noqa: SLF001
-    api._stack_codes = {  # noqa: SLF001
-        "Statistik": _STAT_CODE,
-    }
+    api._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
 
     async with respx.mock:
         respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(
-            return_value=httpx.Response(200, text=mock_html),
+            side_effect=[
+                httpx.Response(200, text=stat_html),
+                httpx.Response(200, text=empty_html),
+            ],
         )
+
+        await api.update_all(["statistics"])
+        assert api.stats["requests"] == 1
+        assert api.stats["successes"] == 1
+        assert api.stats["integrity_failures"] == 0
 
         with pytest.raises(McuResourceError):
             await api.update_all(["statistics"])
 
-        assert api.stats["requests"] == 1
-        assert api.stats["successes"] == 0
+        assert api.stats["requests"] == 2  # noqa: PLR2004
+        assert api.stats["successes"] == 1
         assert api.stats["integrity_failures"] == 1
 
 
@@ -536,12 +668,228 @@ async def test_autodetect_token_splits_delimiters_and_validates_hex(
 
 
 @pytest.mark.asyncio
-async def test_update_all_mock_matches_live_none_normalization(
+async def test_update_all_mock_get_value_and_postprocess(
     api: WebifConnection,
 ) -> None:
-    """Mock updates use the same '--' -> None normalization and sync postprocessing."""
-    data = await api.update_all_mock(["heating_circuit", "heat_pump"])
+    """Mock updates normalize values, support get_value(), and run postprocessing."""
+    data = await api.update_all_mock(
+        ["heating_circuit1", "heat_pump", "electric_heater"]
+    )
 
-    assert data["heating_circuit"]["flow_target_temperature"] is None
-    assert data["heat_pump"]["fault_message"] is None
-    assert data["heat_pump"]["flow_temperature"] == "63.0"
+    assert data["heating_circuit1"]["flow_target_temperature"] is None
+    assert api.get_value("heating_circuit1", "flow_target_temperature") is None
+    assert api.get_value("heating_circuit1", "flow_temperature") == "62.0"
+    assert api.get_value("heat_pump", "fault_message") is None
+    assert api.get_value("heat_pump", "flow_temperature") == "63.0"
+    assert api.get_value("electric_heater", "status") == "0"
+    assert api.get_value("missing_category", "key") is None
+
+
+def test_version_fallback_when_package_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_version falls back cleanly when package metadata is unavailable."""
+
+    def raise_not_found(_name: str) -> str:
+        raise importlib.metadata.PackageNotFoundError
+
+    monkeypatch.setattr(importlib.metadata, "version", raise_not_found)
+    reloaded = importlib.reload(version_mod)
+    assert reloaded.__version__ == "0.1.5"
+
+    monkeypatch.undo()
+    importlib.reload(version_mod)
+
+
+@pytest.mark.asyncio
+async def test_load_state_oserror_and_save_state_atomic_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_load_state recovers from OSError and _save_state cleans temp files on error."""
+    conn = WebifConnection("10.10.1.225", "user", "pass", storage_path=tmp_path)
+
+    original_to_thread = asyncio.to_thread
+
+    async def fail_load(
+        func: Callable[..., object], *args: object, **kwargs: object
+    ) -> object:
+        if getattr(func, "__name__", "") == "_load":
+            msg = "disk failure"
+            raise OSError(msg)
+        return await original_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", fail_load)
+    await conn._load_state()  # noqa: SLF001
+    assert conn._cooldown_until == 0.0  # noqa: SLF001
+    assert conn._stack_codes == {}  # noqa: SLF001
+    monkeypatch.undo()
+
+    def fail_dump(*_args: object, **_kwargs: object) -> None:
+        msg = "serialize failure"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(json, "dump", fail_dump)
+    with pytest.raises(RuntimeError, match="serialize failure"):
+        await conn._save_state()  # noqa: SLF001
+
+    tmp_files = await asyncio.to_thread(lambda: list(tmp_path.glob("*.tmp")))
+    assert tmp_files == []
+    await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_request_cooldown_wait_and_error_branches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover cooldown sleep, PoolTimeout, ConnectError, and unexpected errors."""
+    sleep_mock = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep_mock)
+
+    async with WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=10.0,
+        storage_path=tmp_path,
+    ) as conn:
+        conn._cooldown_until = time.monotonic() + 5.0  # noqa: SLF001
+
+        async with respx.mock:
+            respx.get("http://10.10.1.225/settings_export.html").mock(
+                side_effect=[
+                    httpx.PoolTimeout("pool exhausted"),
+                    httpx.ConnectError("connection refused"),
+                    WeishauptWebifError("domain error"),
+                    RuntimeError("boom"),
+                ],
+            )
+
+            with pytest.raises(ConnectionTimeoutError, match="Request timeout"):
+                await conn._request("GET", "/settings_export.html")  # noqa: SLF001
+            assert conn.stats["cooldowns"] == 1
+            sleep_mock.assert_awaited_once()
+
+            conn._cooldown_until = 0.0  # noqa: SLF001
+            with pytest.raises(WeishauptWebifError, match="Connection refused"):
+                await conn._request("GET", "/settings_export.html")  # noqa: SLF001
+
+            conn._cooldown_until = 0.0  # noqa: SLF001
+            with pytest.raises(WeishauptWebifError, match="domain error"):
+                await conn._request("GET", "/settings_export.html")  # noqa: SLF001
+
+            conn._cooldown_until = 0.0  # noqa: SLF001
+            with pytest.raises(WeishauptWebifError, match="Unexpected error: boom"):
+                await conn._request("GET", "/settings_export.html")  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_handle_expired_session_on_login_url_and_login_edge_cases(
+    api: WebifConnection,
+) -> None:
+    """Cover direct /login.html redirect, HTTPError, and unexpected login response."""
+    with pytest.raises(SessionExpiredError, match="Redirected to login"):
+        await api._handle_expired_session("GET", "/login.html")  # noqa: SLF001
+
+    async with respx.mock:
+        respx.post("http://10.10.1.225/login.html").mock(
+            side_effect=httpx.DecodingError("corrupt"),
+        )
+        with pytest.raises(WeishauptWebifError, match="HTTP error during login"):
+            await api._login()  # noqa: SLF001
+
+    async with respx.mock:
+        respx.post("http://10.10.1.225/login.html").mock(
+            return_value=httpx.Response(200, text="<html>other</html>"),
+        )
+        with pytest.raises(WeishauptWebifError, match="Unexpected response"):
+            await api._login()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_autodetect_non_200_and_discovery_filter_branches(
+    api: WebifConnection,
+) -> None:
+    """Cover non-200 overview, non-stack links, missing h5, and unknown menu labels."""
+    async with respx.mock:
+        respx.get("http://10.10.1.225/settings_export.html").mock(
+            return_value=httpx.Response(500, text="error"),
+        )
+        assert await api._autodetect_token() is None  # noqa: SLF001
+
+    overview_with_noise = (
+        "<html>"
+        '<a href="/home.html">Home</a>'
+        f'<a href="/settings_export.html?stack={_INFO_HEADER}">Info</a>'
+        "</html>"
+    )
+    discovery_with_noise = (
+        "<html>"
+        '<a href="/home.html">NoH5</a>'
+        '<a href="/settings_export.html?stack=abc,def"><h5>Unbekannt</h5></a>'
+        f'<a href="/settings_export.html?stack={_INFO_HEADER},{_STAT_CODE}">'
+        "<h5>Statistik</h5></a>"
+        "</html>"
+    )
+    async with respx.mock:
+        respx.get(
+            "http://10.10.1.225/settings_export.html",
+            params={"stack": _INFO_HEADER},
+        ).mock(
+            return_value=httpx.Response(200, text=discovery_with_noise),
+        )
+        respx.get("http://10.10.1.225/settings_export.html").mock(
+            return_value=httpx.Response(200, text=overview_with_noise),
+        )
+        token = await api._autodetect_token()  # noqa: SLF001
+        assert token == _STACK_ID
+        api._token = token  # noqa: SLF001
+        codes = await api._discover_stack_codes()  # noqa: SLF001
+        assert codes == {"Statistik": _STAT_CODE}
+
+
+@pytest.mark.asyncio
+async def test_update_all_cancelled_http_500_count_mismatch_and_invalid_category(
+    api: WebifConnection,
+) -> None:
+    """Cover CancelledError cleanup, HTTP 500 skip, count mismatch, and ValueError."""
+    with pytest.raises(ValueError, match="Invalid category"):
+        await api.update_all(["invalid_category"])
+
+    api._initialized = True  # noqa: SLF001
+    api._token = _STACK_ID  # noqa: SLF001
+    api._stack_codes = {  # noqa: SLF001
+        "Heizkreis1": _HK1_CODE,
+        "Statistik": _STAT_CODE,
+    }
+
+    partial_hk1_html = (
+        "<html>"
+        '<div class="col-3"></div>'
+        '<div class="col-3"></div>'
+        '<div class="col-3">'
+        '<div class="nav-link browseobj"><h5>Außentemperatur</h5>11.5 °C</div>'
+        "</div></html>"
+    )
+    async with respx.mock:
+        respx.get(url__regex=re.compile(r".*0C000C19.*")).mock(
+            return_value=httpx.Response(200, text=partial_hk1_html),
+        )
+        respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(
+            return_value=httpx.Response(500, text="server error"),
+        )
+        result = await api.update_all(["heating_circuit1", "statistics"])
+        assert result == {"heating_circuit1": {"outside_temperature": "11.5"}}
+
+    def raise_cancelled(_request: httpx.Request) -> httpx.Response:
+        raise asyncio.CancelledError
+
+    async with respx.mock:
+        respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(
+            side_effect=raise_cancelled,
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await api.update_all(["statistics"])
+        assert api._client is None  # noqa: SLF001

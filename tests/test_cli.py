@@ -6,7 +6,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from weishaupt_webif_api.__main__ import _main, _parse_args
+from weishaupt_webif_api import WebifConnection
+from weishaupt_webif_api.__main__ import _main, _parse_args, main
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -85,3 +86,69 @@ async def test_cli_creates_storage_dir_and_cleans_up_handlers(
     assert await asyncio.to_thread(nested_dir.is_dir)
     assert await asyncio.to_thread((nested_dir / "weishaupt_webif_api.log").is_file)
     assert logger.handlers == handlers_before
+
+
+@pytest.mark.asyncio
+async def test_cli_live_mode_error_retry_and_critical_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise live update_all, inner retry on failure, and outer critical handler."""
+    calls = 0
+
+    async def fake_update_all(_self: WebifConnection) -> dict[str, dict[str, str]]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"statistics": {"electrical_energy_day": "1.0"}}
+        msg = "transient failure"
+        raise RuntimeError(msg)
+
+    sleep_calls = 0
+
+    async def fake_sleep(_seconds: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls == 2:  # noqa: PLR2004
+            msg = "fatal sleep failure"
+            raise RuntimeError(msg)
+
+    monkeypatch.setattr(WebifConnection, "update_all", fake_update_all)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    args = _parse_args(
+        [
+            "10.0.0.1",
+            "admin",
+            "secret",
+            "--path",
+            str(tmp_path),
+            "--interval",
+            "1",
+            "--retry-interval",
+            "1",
+        ],
+    )
+    await _main(args)
+
+    assert calls == 2  # noqa: PLR2004
+    assert sleep_calls == 2  # noqa: PLR2004
+
+
+def test_cli_main_entrypoint_invokes_async_main(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """main() parses argv and runs _main() suppressing KeyboardInterrupt."""
+    called = False
+
+    async def fake_main(_args: object) -> None:
+        nonlocal called
+        called = True
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("weishaupt_webif_api.__main__._main", fake_main)
+
+    main(["--mock", "--path", str(tmp_path)])
+
+    assert called is True
