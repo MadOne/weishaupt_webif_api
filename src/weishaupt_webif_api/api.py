@@ -8,12 +8,13 @@ import time
 import types
 from http.cookiejar import LWPCookieJar
 from pathlib import Path
-from typing import Any, NoReturn, Self, cast
+from typing import Any, NoReturn, Self, TypedDict, cast
 
 import httpx
 from bs4 import BeautifulSoup
 from bs4.element import Tag
 
+from ._version import __version__
 from .const import (
     EXPECTED_COUNTS,
     INFO_HEADER,
@@ -52,6 +53,17 @@ def _normalize_raw_value(raw_value: str) -> str | None:
         return None
     match = UNIT_SUFFIX_RE.match(cleaned)
     return match.group(1) if match else cleaned
+
+
+class CommunicationStats(TypedDict):
+    """Typed communication statistics for a WebifConnection."""
+
+    requests: int
+    successes: int
+    integrity_failures: int
+    timeouts: int
+    cooldowns: int
+    max_duration: float
 
 
 class WebifConnection:
@@ -101,7 +113,7 @@ class WebifConnection:
         self._base_url = f"http://{self._ip}"
         self._values: dict[str, dict[str, dict[str, str | None]]] = {}
         self._initialized = False
-        self._stats = {
+        self._stats: CommunicationStats = {
             "requests": 0,
             "successes": 0,
             "integrity_failures": 0,
@@ -111,7 +123,7 @@ class WebifConnection:
         }
 
         self._headers = {
-            "User-Agent": "Mozilla/5.0 Weishaupt-Webif-API/0.1.0",
+            "User-Agent": f"Mozilla/5.0 Weishaupt-Webif-API/{__version__}",
             "Accept": (
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
             ),
@@ -270,7 +282,7 @@ class WebifConnection:
             )
 
     @property
-    def stats(self) -> dict[str, int | float]:
+    def stats(self) -> CommunicationStats:
         """Return communication statistics."""
         return self._stats
 
@@ -804,10 +816,11 @@ class WebifConnection:
             features="html.parser",
         )
 
-        cols = soup.find_all(
-            "div",
-            class_="col-3",
-        )
+        cols = [
+            col
+            for col in soup.find_all("div", class_="col-3")
+            if isinstance(col, Tag)
+        ]
 
         if len(cols) < MIN_DATA_COLUMNS:
             self._stats["integrity_failures"] += 1
@@ -1134,9 +1147,8 @@ def normalize_webif_category(category: str) -> str:
     try:
         return WEBIF_CATEGORY_MAP[category]
     except KeyError as err:
-        raise WeishauptWebifError(
-            f"Unknown WebIF category: {category!r}",
-        ) from err
+        msg = f"Unknown WebIF category: {category!r}"
+        raise WeishauptWebifError(msg) from err
 
 
 def denormalize_webif_category(category: str) -> str:
@@ -1153,6 +1165,5 @@ def normalize_webif_key(key: str) -> str:
     try:
         return WEBIF_KEY_MAP[key]
     except KeyError as err:
-        raise WeishauptWebifError(
-            f"Unknown WebIF key: {key!r}",
-        ) from err
+        msg = f"Unknown WebIF key: {key!r}"
+        raise WeishauptWebifError(msg) from err

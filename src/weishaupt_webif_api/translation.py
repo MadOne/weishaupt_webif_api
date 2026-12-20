@@ -1,3 +1,5 @@
+"""Translation maps between raw German WebIF labels and normalized API names."""
+
 WEBIF_CATEGORY_MAP: dict[str, str] = {
     "Heizkreis": "heating_circuit",
     "Heizkreis1": "heating_circuit1",

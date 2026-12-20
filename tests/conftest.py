@@ -1,10 +1,14 @@
 """Common fixtures for Weishaupt WebIF API tests."""
 
-from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
+
 from weishaupt_webif_api import WebifConnection
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Callable
 
 
 @pytest.fixture
@@ -23,7 +27,7 @@ def load_fixture() -> Callable[[str], str]:
 
 
 @pytest.fixture
-async def api(tmp_path: Path) -> AsyncGenerator[WebifConnection, None]:
+async def api(tmp_path: Path) -> AsyncGenerator[WebifConnection]:
     """Fixture for an active WebifConnection during testing."""
     conn = WebifConnection(
         "10.10.1.225",

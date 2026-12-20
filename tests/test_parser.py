@@ -1,10 +1,11 @@
 """Tests for the HTML parsing and normalization logic."""
 
 import logging
-from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import pytest
 from bs4 import BeautifulSoup
+
 from weishaupt_webif_api import WebifConnection, WeishauptWebifError
 from weishaupt_webif_api.api import (
     _normalize_raw_value,
@@ -13,6 +14,9 @@ from weishaupt_webif_api.api import (
 )
 from weishaupt_webif_api.const import MIN_DATA_COLUMNS
 from weishaupt_webif_api.translation import WEBIF_CATEGORY_MAP
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def test_get_values_parsing(

@@ -4,19 +4,25 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import Callable
-from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import respx
+
 from weishaupt_webif_api import (
+    WEBIF_CATEGORY_MAP,
+    WEBIF_KEY_MAP,
     ConnectionTimeoutError,
     McuResourceError,
     SessionExpiredError,
     WebifConnection,
     WeishauptWebifError,
+    __version__,
+    denormalize_webif_category,
+    normalize_webif_category,
+    normalize_webif_key,
 )
 from weishaupt_webif_api.api import MAX_CONSECUTIVE_INTEGRITY_FAILURES
 from weishaupt_webif_api.const import (
@@ -24,6 +30,10 @@ from weishaupt_webif_api.const import (
     INFO_HEADER,
     NAV_LABEL_TO_CATEGORY,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
 
 _STACK_ID = "F9AF"
 _INFO_HEADER = INFO_HEADER.format(token=_STACK_ID)
@@ -48,6 +58,18 @@ def test_const_heating_circuit_mappings() -> None:
     for idx in range(1, 6):
         assert EXPECTED_COUNTS[f"Heizkreis{idx}"] == 6  # noqa: PLR2004
         assert NAV_LABEL_TO_CATEGORY[f"Heizkreis {idx}"] == f"Heizkreis{idx}"
+
+
+def test_public_exports_and_version_sync(api: WebifConnection) -> None:
+    """Top-level exports and User-Agent stay synchronized with package version."""
+    assert __version__ == "0.1.5"
+    user_agent = api._headers["User-Agent"]  # noqa: SLF001
+    assert user_agent == f"Mozilla/5.0 Weishaupt-Webif-API/{__version__}"
+    assert normalize_webif_category("Statistik") == "statistics"
+    assert denormalize_webif_category("statistics") == "Statistik"
+    assert normalize_webif_key("Vorlauftemperatur") == "flow_temperature"
+    assert "Statistik" in WEBIF_CATEGORY_MAP
+    assert "Vorlauftemperatur" in WEBIF_KEY_MAP
 
 
 @pytest.mark.asyncio

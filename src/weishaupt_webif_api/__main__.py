@@ -58,7 +58,7 @@ async def _main(args: argparse.Namespace) -> None:
                         args.interval,
                     )
                     await asyncio.sleep(args.interval)
-                except (asyncio.CancelledError, KeyboardInterrupt):
+                except asyncio.CancelledError, KeyboardInterrupt:
                     raise
                 except Exception as err:  # noqa: BLE001
                     logger.error(  # noqa: TRY400
@@ -67,7 +67,7 @@ async def _main(args: argparse.Namespace) -> None:
                         args.retry_interval,
                     )
                     await asyncio.sleep(args.retry_interval)
-        except (asyncio.CancelledError, KeyboardInterrupt):
+        except asyncio.CancelledError, KeyboardInterrupt:
             # Graceful exit on Ctrl+C
             pass
         except Exception as err:  # noqa: BLE001

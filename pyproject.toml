@@ -7,7 +7,7 @@ name = "weishaupt-webif-api"
 version = "0.1.5"
 description = "Async Python library for the Weishaupt WebIF heat pump interface."
 readme = {file = "README.md", content-type = "text/markdown"}
-requires-python = ">=3.9"
+requires-python = ">=3.14"
 license = "MIT"
 authors = [
     {name = "Mad_One", email = "madone85@googlemail.com"},
@@ -19,11 +19,7 @@ dependencies = [
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Home Automation",
 ]
 
@@ -63,15 +59,17 @@ package-dir = {"" = "src"}
 
 [tool.ruff]
 line-length = 88
-target-version = "py311"
-src = ["weishaupt_webif_api", "tests"]
+target-version = "py314"
+src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = [
-    "ALL"
+    "ALL",
 ]
 
 ignore = [
+    "COM812", # conflicts with ruff format
+    "CPY001", # no per-file copyright headers
     "D203", # one-blank-line-before-class (incompatible with D211)
     "D213", # multi-line-summary-second-line (incompatible with D212)
 ]
@@ -80,15 +78,13 @@ ignore = [
 # Ignore S101 (assert statements) in all test files
 "tests/**/*.py" = ["S101"]
 
-
-
-
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
 line-ending = "lf"
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.14"
+strict = true
 warn_return_any = true
 warn_unused_configs = true
