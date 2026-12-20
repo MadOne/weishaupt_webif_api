@@ -5,10 +5,9 @@ import json
 import logging
 import tempfile
 import time
-import types
 from http.cookiejar import LWPCookieJar
 from pathlib import Path
-from typing import Any, NoReturn, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Any, NoReturn, Self, TypedDict, cast
 
 import httpx
 from bs4 import BeautifulSoup
@@ -34,6 +33,9 @@ from .exceptions import (
     WeishauptWebifError,
 )
 from .translation import WEBIF_CATEGORY_MAP, WEBIF_KEY_MAP
+
+if TYPE_CHECKING:
+    import types
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -149,7 +151,7 @@ class WebifConnection:
             try:
                 with self._state_file.open(encoding="utf-8") as f:
                     return cast("dict[str, Any]", json.load(f))
-            except (FileNotFoundError, json.JSONDecodeError):
+            except FileNotFoundError, json.JSONDecodeError:
                 return {}
 
         try:
@@ -817,9 +819,7 @@ class WebifConnection:
         )
 
         cols = [
-            col
-            for col in soup.find_all("div", class_="col-3")
-            if isinstance(col, Tag)
+            col for col in soup.find_all("div", class_="col-3") if isinstance(col, Tag)
         ]
 
         if len(cols) < MIN_DATA_COLUMNS:
