@@ -998,3 +998,75 @@ async def test_discover_closes_client_on_error(api: WebifConnection) -> None:
         with pytest.raises(McuResourceError, match="autodetect"):
             await api.discover(force=True)
         assert api._client is None  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        '<html><div class="col-3"></div></html>',
+        "<html>" + '<div class="col-3"></div>' * 3 + "</html>",
+    ],
+)
+@pytest.mark.asyncio
+async def test_incomplete_fetch_triggers_cooldown_penalty(
+    tmp_path: Path,
+    html: str,
+) -> None:
+    """Incomplete columns or zero parsed values apply and persist cooldown_delay."""
+    async with WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=20.0,
+        storage_path=tmp_path,
+    ) as conn:
+        assert conn.request_delay == 0.0
+        assert conn.cooldown_delay == 20.0  # noqa: PLR2004
+        assert conn.cooldown_remaining == 0.0
+
+        conn._token = _STACK_ID  # noqa: SLF001
+        conn._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
+
+        async with respx.mock:
+            respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(
+                return_value=httpx.Response(200, text=html),
+            )
+            with pytest.raises(McuResourceError):
+                await conn.update_all(["statistics"])
+
+        assert conn.cooldown_remaining > 0.0
+        saved = json.loads((tmp_path / "lwp_state.json").read_text(encoding="utf-8"))
+        assert saved["cooldown_expiry"] > time.time()
+
+
+@pytest.mark.asyncio
+async def test_count_mismatch_does_not_trigger_cooldown(tmp_path: Path) -> None:
+    """Different field count on another device variant does not trigger cooldown."""
+    partial_hk1_html = (
+        "<html>"
+        '<div class="col-3"></div>'
+        '<div class="col-3"></div>'
+        '<div class="col-3">'
+        '<div class="nav-link browseobj"><h5>Außentemperatur</h5>11.5 °C</div>'
+        "</div></html>"
+    )
+    async with WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=20.0,
+        storage_path=tmp_path,
+    ) as conn:
+        conn._token = _STACK_ID  # noqa: SLF001
+        conn._stack_codes = {"Heizkreis1": _HK1_CODE}  # noqa: SLF001
+
+        async with respx.mock:
+            respx.get(url__regex=re.compile(r".*0C000C19.*")).mock(
+                return_value=httpx.Response(200, text=partial_hk1_html),
+            )
+            result = await conn.update_all(["heating_circuit1"])
+
+        assert result == {"heating_circuit1": {"outside_temperature": "11.5"}}
+        assert conn.cooldown_remaining == 0.0

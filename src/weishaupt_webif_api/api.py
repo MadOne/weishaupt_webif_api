@@ -299,6 +299,21 @@ class WebifConnection:
         """Return communication statistics."""
         return self._stats
 
+    @property
+    def request_delay(self) -> float:
+        """Return the configured breather delay between requests in seconds."""
+        return self._request_delay
+
+    @property
+    def cooldown_delay(self) -> float:
+        """Return the configured cooldown penalty after failures in seconds."""
+        return self._cooldown_delay
+
+    @property
+    def cooldown_remaining(self) -> float:
+        """Return the remaining active cooldown duration in seconds."""
+        return max(0.0, self._cooldown_until - time.monotonic())
+
     async def _close_client(self) -> None:
         """Close and clear the underlying HTTP client."""
         client = self._client
@@ -815,6 +830,14 @@ class WebifConnection:
 
         return cycle_results
 
+    async def _record_integrity_failure(self) -> None:
+        """Record an integrity failure and apply the configured cooldown penalty."""
+        self._stats["integrity_failures"] += 1
+        self._consecutive_integrity_failures += 1
+        if self._cooldown_delay > 0:
+            self._cooldown_until = time.monotonic() + self._cooldown_delay
+            await self._save_state()
+
     async def _fetch_category_data(
         self,
         category: str,
@@ -854,8 +877,7 @@ class WebifConnection:
         cols = _find_tags(soup, "div", class_="col-3")
 
         if len(cols) < MIN_DATA_COLUMNS:
-            self._stats["integrity_failures"] += 1
-            self._consecutive_integrity_failures += 1
+            await self._record_integrity_failure()
 
             _LOGGER.warning(
                 "Incomplete WebIF page for '%s': got %d column(s), "
@@ -872,8 +894,7 @@ class WebifConnection:
         expected = EXPECTED_COUNTS.get(raw_category, 0)
 
         if found == 0:
-            self._stats["integrity_failures"] += 1
-            self._consecutive_integrity_failures += 1
+            await self._record_integrity_failure()
 
             _LOGGER.warning(
                 "No values parsed for '%s' (token '%s'); skipping",
