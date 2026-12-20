@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import tempfile
 import time
 import types
 from http.cookiejar import LWPCookieJar
@@ -71,7 +72,7 @@ class WebifConnection:
         self._request_lock = asyncio.Lock()
         self._request_delay = request_delay
         self._cooldown_delay = cooldown_delay
-        self._last_request_time = 0.0
+        self._last_request_time: float | None = None
         self._cooldown_until = 0.0
         self._base_url = f"http://{self._ip}"
         self._values: dict[str, dict[str, dict[str, str]]] = {}
@@ -91,9 +92,6 @@ class WebifConnection:
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
             ),
             "Accept-Language": "de-DE,de;q=0.9",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Origin": self._base_url,
-            "Referer": f"{self._base_url}/login.html",
         }
 
         self._client: httpx.AsyncClient | None = None
@@ -155,8 +153,23 @@ class WebifConnection:
         }
 
         def _save() -> None:
-            with self._state_file.open("w", encoding="utf-8") as f:
-                json.dump(state_data, f)
+            self._storage_path.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self._storage_path,
+                prefix=f"{self._state_file.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                try:
+                    json.dump(state_data, tmp)
+                    tmp.flush()
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+            tmp_path.replace(self._state_file)
 
         await asyncio.to_thread(_save)
 
@@ -237,13 +250,18 @@ class WebifConnection:
         """Return communication statistics."""
         return self._stats
 
-    async def close(self) -> None:
-        """Gracefully close the underlying HTTP client."""
-        if self._client and not self._client.is_closed:
-            await self._client.aclose()
-
+    async def _close_client(self) -> None:
+        """Close and clear the underlying HTTP client."""
+        client = self._client
         self._client = None
         self._cookies_loaded = False
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    async def close(self) -> None:
+        """Gracefully close the underlying HTTP client."""
+        self._check_and_reset_stats(force=True)
+        await self._close_client()
 
     async def _request(
         self,
@@ -270,18 +288,18 @@ class WebifConnection:
                 await asyncio.sleep(wait_time)
                 now = time.monotonic()
 
-            elapsed = now - self._last_request_time
+            if self._last_request_time is not None:
+                elapsed = now - self._last_request_time
 
-            if elapsed < self._request_delay:
-                time_to_wait = self._request_delay - elapsed
+                if elapsed < self._request_delay:
+                    time_to_wait = self._request_delay - elapsed
 
-                _LOGGER.debug(
-                    "Breather delay: waiting %.1fs",
-                    time_to_wait,
-                )
+                    _LOGGER.debug(
+                        "Breather delay: waiting %.1fs",
+                        time_to_wait,
+                    )
 
-                await asyncio.sleep(time_to_wait)
-                now = time.monotonic()
+                    await asyncio.sleep(time_to_wait)
 
             return await self._do_request(
                 method,
@@ -289,10 +307,17 @@ class WebifConnection:
                 **kwargs,
             )
 
+    @staticmethod
+    def _is_login_response(response: httpx.Response) -> bool:
+        """Return True when the response indicates an unauthenticated session."""
+        return "login.html" in str(response.url) or 'name="pass"' in response.text
+
     async def _do_request(
         self,
         method: str,
         url: str,
+        *,
+        retry: bool = True,
         **kwargs: Any,  # noqa: ANN401
     ) -> httpx.Response:
         """Execute an HTTP request and handle session expiration."""
@@ -309,13 +334,18 @@ class WebifConnection:
                 **kwargs,
             )
 
-        except httpx.ConnectTimeout as err:
+        except httpx.TimeoutException as err:
             self._stats["timeouts"] += 1
             self._last_request_time = time.monotonic()
             self._cooldown_until = self._last_request_time + self._cooldown_delay
             await self._save_state()
 
-            msg = f"Connect timeout to {url}"
+            if isinstance(err, httpx.ConnectTimeout):
+                msg = f"Connect timeout to {url}"
+            elif isinstance(err, httpx.ReadTimeout):
+                msg = f"Read timeout from {url}"
+            else:
+                msg = f"Request timeout for {url}"
             raise ConnectionTimeoutError(msg) from err
 
         except httpx.ConnectError as err:
@@ -325,15 +355,6 @@ class WebifConnection:
 
             msg = f"Connection refused at {url}"
             raise WeishauptWebifError(msg) from err
-
-        except httpx.ReadTimeout as err:
-            self._stats["timeouts"] += 1
-            self._last_request_time = time.monotonic()
-            self._cooldown_until = self._last_request_time + self._cooldown_delay
-            await self._save_state()
-
-            msg = f"Read timeout from {url}"
-            raise ConnectionTimeoutError(msg) from err
 
         except Exception as err:
             if isinstance(err, WeishauptWebifError):
@@ -353,7 +374,12 @@ class WebifConnection:
 
             await self._save_state()
 
-            if "login.html" in str(response.url) or 'name="pass"' in response.text:
+            if self._is_login_response(response):
+                if not retry:
+                    msg = (
+                        "Authentication failed: Still redirected to login after retry."
+                    )
+                    raise SessionExpiredError(msg)
                 return await self._handle_expired_session(
                     method,
                     url,
@@ -361,10 +387,11 @@ class WebifConnection:
                 )
 
             _LOGGER.debug(
-                "WEBIF %s %s -> %s",
+                "WEBIF %s %s -> %s%s",
                 method,
                 response.url,
                 response.status_code,
+                "" if retry else " (retry)",
             )
 
             return response
@@ -376,45 +403,21 @@ class WebifConnection:
         **kwargs: Any,  # noqa: ANN401
     ) -> httpx.Response:
         """Handle re-authentication when session expires."""
-        if url != "/login.html":
-            _LOGGER.info("Session expired. Re-authenticating...")
+        if url == "/login.html":
+            msg = "Authentication failed: Redirected to login."
+            raise SessionExpiredError(msg)
 
-            await self._login()
+        _LOGGER.info("Session expired. Re-authenticating...")
 
-            await asyncio.sleep(self._request_delay)
+        await self._login()
+        await asyncio.sleep(self._request_delay)
 
-            self._stats["requests"] += 1
-            start_retry = time.monotonic()
-
-            client = await self._get_client()
-
-            response = await client.request(
-                method,
-                url,
-                **kwargs,
-            )
-
-            duration_retry = time.monotonic() - start_retry
-
-            self._stats["max_duration"] = max(
-                self._stats["max_duration"],
-                duration_retry,
-            )
-            self._last_request_time = time.monotonic()
-
-            await self._save_state()
-
-            _LOGGER.debug(
-                "WEBIF %s %s -> %s (retry)",
-                method,
-                response.url,
-                response.status_code,
-            )
-
-            return response
-
-        msg = "Authentication failed: Redirected to login."
-        raise SessionExpiredError(msg)
+        return await self._do_request(
+            method,
+            url,
+            retry=False,
+            **kwargs,
+        )
 
     async def _login(self) -> None:
         """Perform the authentication process."""
@@ -432,6 +435,10 @@ class WebifConnection:
                     "user": self._username,
                     "pass": self._password,
                 },
+                headers={
+                    "Origin": self._base_url,
+                    "Referer": f"{self._base_url}/login.html",
+                },
             )
 
             end_time = time.monotonic()
@@ -444,6 +451,23 @@ class WebifConnection:
             )
 
             await self._save_state()
+
+        except httpx.TimeoutException as err:
+            self._stats["timeouts"] += 1
+            self._last_request_time = time.monotonic()
+            self._cooldown_until = self._last_request_time + self._cooldown_delay
+            await self._save_state()
+
+            msg = "Timeout during login"
+            raise ConnectionTimeoutError(msg) from err
+
+        except httpx.ConnectError as err:
+            self._last_request_time = time.monotonic()
+            self._cooldown_until = self._last_request_time + self._cooldown_delay
+            await self._save_state()
+
+            msg = f"Connection error during login: {err}"
+            raise WeishauptWebifError(msg) from err
 
         except httpx.HTTPError as err:
             msg = f"HTTP error during login: {err}"
@@ -702,14 +726,14 @@ class WebifConnection:
                 "WebIF update failed: %s. Resetting connection.",
                 err,
             )
-            await self.close()
+            await self._close_client()
             raise
 
         except asyncio.CancelledError:
             _LOGGER.debug(
                 "WebIF update task cancelled. Cleaning up connection.",
             )
-            await self.close()
+            await self._close_client()
             raise
 
         return cycle_results

@@ -1,15 +1,23 @@
 """Tests for the Weishaupt WebIF API module."""
 
+import asyncio
 import json
 import re
 import time
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import respx
-from weishaupt_webif_api import McuResourceError, WebifConnection
+from weishaupt_webif_api import (
+    ConnectionTimeoutError,
+    McuResourceError,
+    SessionExpiredError,
+    WebifConnection,
+    WeishauptWebifError,
+)
 from weishaupt_webif_api.api import MAX_CONSECUTIVE_INTEGRITY_FAILURES
 from weishaupt_webif_api.const import (
     EXPECTED_COUNTS,
@@ -275,7 +283,7 @@ async def test_persistence_logic(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_login_redirection(api: WebifConnection) -> None:
-    """Test that the API detects a redirect to login.html as an expired session."""
+    """Raise SessionExpiredError when retry after login is still unauthenticated."""
     async with respx.mock:
         respx.get(url__regex=re.compile(r".*settings_export.html.*")).mock(
             return_value=httpx.Response(303, headers={"Location": "/login.html"}),
@@ -290,10 +298,172 @@ async def test_login_redirection(api: WebifConnection) -> None:
             return_value=httpx.Response(200),
         )
 
-        with pytest.raises(McuResourceError):
+        with pytest.raises(SessionExpiredError, match="after retry"):
             await api.update_all(["heating_circuit"])
 
         assert login_post.called
+        login_headers = login_post.calls[0].request.headers
+        assert login_headers["origin"] == "http://10.10.1.225"
+        assert login_headers["referer"] == "http://10.10.1.225/login.html"
+
+
+@pytest.mark.asyncio
+async def test_retry_after_login_maps_timeout_to_domain_error(
+    tmp_path: Path,
+) -> None:
+    """Retry after re-authentication uses the same timeout and cooldown handling."""
+    conn = WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=30.0,
+        storage_path=tmp_path,
+    )
+    try:
+        async with respx.mock:
+            respx.get("http://10.10.1.225/settings_export.html").mock(
+                side_effect=[
+                    httpx.Response(303, headers={"Location": "/login.html"}),
+                    httpx.ReadTimeout("retry timed out"),
+                ],
+            )
+            respx.get("http://10.10.1.225/login.html").mock(
+                return_value=httpx.Response(200, text='<html>name="pass"</html>'),
+            )
+            respx.post("http://10.10.1.225/login.html").mock(
+                return_value=httpx.Response(303, headers={"Location": "/home.html"}),
+            )
+            respx.get("http://10.10.1.225/home.html").mock(
+                return_value=httpx.Response(200),
+            )
+
+            with pytest.raises(ConnectionTimeoutError):
+                await conn.update_all(["statistics"])
+
+            assert conn.stats["timeouts"] == 1
+            assert conn._cooldown_until > time.monotonic()  # noqa: SLF001
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_login_timeout_and_connect_error_set_cooldown(
+    tmp_path: Path,
+) -> None:
+    """Login TimeoutException and ConnectError update cooldown and persist state."""
+    timeout_conn = WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=25.0,
+        storage_path=tmp_path,
+    )
+    try:
+        async with respx.mock:
+            respx.post("http://10.10.1.225/login.html").mock(
+                side_effect=httpx.ReadTimeout("login timeout"),
+            )
+            with pytest.raises(ConnectionTimeoutError):
+                await timeout_conn._login()  # noqa: SLF001
+
+        assert timeout_conn.stats["timeouts"] == 1
+        assert timeout_conn._cooldown_until > time.monotonic()  # noqa: SLF001
+        saved = json.loads((tmp_path / "lwp_state.json").read_text(encoding="utf-8"))
+        assert saved["cooldown_expiry"] > time.time()
+    finally:
+        await timeout_conn.close()
+
+    connect_conn = WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=25.0,
+        storage_path=tmp_path,
+    )
+    try:
+        async with respx.mock:
+            respx.post("http://10.10.1.225/login.html").mock(
+                side_effect=httpx.ConnectError("refused"),
+            )
+            with pytest.raises(WeishauptWebifError, match="Connection error"):
+                await connect_conn._login()  # noqa: SLF001
+
+        assert connect_conn._cooldown_until > time.monotonic()  # noqa: SLF001
+    finally:
+        await connect_conn.close()
+
+
+@pytest.mark.asyncio
+async def test_get_headers_and_initial_request_no_breather_delay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET requests omit POST-only headers and the first request skips breather wait."""
+    sleep_mock = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep_mock)
+
+    conn = WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=10.0,
+        cooldown_delay=0.0,
+        storage_path=tmp_path,
+    )
+    try:
+        assert conn._last_request_time is None  # noqa: SLF001
+        assert "Content-Type" not in conn._headers  # noqa: SLF001
+        assert "Origin" not in conn._headers  # noqa: SLF001
+        assert "Referer" not in conn._headers  # noqa: SLF001
+
+        async with respx.mock:
+            route = respx.get("http://10.10.1.225/settings_export.html").mock(
+                return_value=httpx.Response(200, text=_OVERVIEW_HTML),
+            )
+
+            await conn._request("GET", "/settings_export.html")  # noqa: SLF001
+            sleep_mock.assert_not_awaited()
+            req_headers = route.calls[0].request.headers
+            assert "content-type" not in req_headers
+            assert "origin" not in req_headers
+            assert "referer" not in req_headers
+
+            await conn._request("GET", "/settings_export.html")  # noqa: SLF001
+            sleep_mock.assert_awaited_once()
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_save_state_atomic_and_close_resets_stats(
+    tmp_path: Path,
+) -> None:
+    """Atomic _save_state leaves no temp files and close() resets stats cleanly."""
+    conn = WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        storage_path=tmp_path,
+    )
+    conn._token = _STACK_ID  # noqa: SLF001
+    conn._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
+    await conn._save_state()  # noqa: SLF001
+
+    tmp_files = await asyncio.to_thread(lambda: list(tmp_path.glob("*.tmp")))
+    assert tmp_files == []
+    saved = json.loads((tmp_path / "lwp_state.json").read_text(encoding="utf-8"))
+    assert saved["token"] == _STACK_ID
+
+    conn._stats["requests"] = 4  # noqa: SLF001
+    conn._stats["successes"] = 3  # noqa: SLF001
+    await conn.close()
+    assert conn.stats["requests"] == 0
+    assert conn.stats["successes"] == 0
+    assert conn._client is None  # noqa: SLF001
 
 
 @pytest.mark.asyncio
