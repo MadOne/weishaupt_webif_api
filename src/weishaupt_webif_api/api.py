@@ -655,8 +655,12 @@ class WebifConnection:
 
         return codes
 
-    async def _ensure_discovery(self) -> None:
+    async def _ensure_discovery(self, *, force: bool = False) -> None:
         """Ensure device token and category stack codes have been discovered."""
+        if force:
+            self._token = None
+            self._stack_codes = {}
+
         if not self._token:
             detected_token = await self._autodetect_token()
             if not detected_token:
@@ -673,6 +677,26 @@ class WebifConnection:
                 msg = "Could not discover WebIF stack codes from Info menu"
                 raise McuResourceError(msg)
             await self._save_state()
+
+    async def discover(self, *, force: bool = False) -> dict[str, str]:
+        """Return discovered category stack codes, persisting them to state.
+
+        Reuses persisted stack codes from ``lwp_state.json`` unless ``force``
+        is ``True`` or no stack codes have been discovered yet.
+        """
+        if not self._initialized:
+            await self._load_state()
+
+        try:
+            await self._ensure_discovery(force=force)
+        except Exception:
+            await self._close_client()
+            raise
+
+        return {
+            normalize_webif_category(raw_category): code
+            for raw_category, code in self._stack_codes.items()
+        }
 
     async def _handle_failed_cycle(
         self,
@@ -701,12 +725,16 @@ class WebifConnection:
     async def update_all(
         self,
         categories: list[str] | None = None,
+        *,
+        force_rediscover: bool = False,
     ) -> dict[str, dict[str, str | None]]:
         """Fetch and update data categories from the heat pump.
 
         Categories use the normalized API names, for example
         ``heat_pump`` or ``statistics``. When ``categories`` is ``None``,
-        only the categories discovered on this device are polled.
+        only the categories discovered on this device are polled. Pass
+        ``force_rediscover=True`` to ignore persisted token/stack codes and
+        re-discover them from the device.
 
         Returns a dict containing only the categories that succeeded during
         the current cycle. Any requested category that fails in this cycle is
@@ -726,7 +754,7 @@ class WebifConnection:
         cycle_results: dict[str, dict[str, str | None]] = {}
 
         try:
-            await self._ensure_discovery()
+            await self._ensure_discovery(force=force_rediscover)
 
             requested = (
                 explicit_requested

@@ -47,12 +47,16 @@ async def _main(args: argparse.Namespace) -> None:
             storage_path=storage_path,
         ) as con:
             try:
+                force_rediscover = bool(args.rediscover)
                 while True:
                     try:
                         if args.mock:
                             data = await con.update_all_mock()
                         else:
-                            data = await con.update_all()
+                            data = await con.update_all(
+                                force_rediscover=force_rediscover,
+                            )
+                            force_rediscover = False
                         summary = ", ".join(
                             [f"[{cat}]: {len(vals)}" for cat, vals in data.items()],
                         )
@@ -172,6 +176,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--mock",
         action="store_true",
         help="Use mock data for development without polling the device",
+    )
+    parser.add_argument(
+        "--rediscover",
+        action="store_true",
+        help="Force fresh token and stack-code discovery on startup",
     )
     return parser
 

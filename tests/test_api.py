@@ -893,3 +893,108 @@ async def test_update_all_cancelled_http_500_count_mismatch_and_invalid_category
         with pytest.raises(asyncio.CancelledError):
             await api.update_all(["statistics"])
         assert api._client is None  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_discover_persists_across_restarts_and_supports_force(
+    tmp_path: Path,
+    load_fixture: Callable[[str], str],
+) -> None:
+    """Discover stack codes once, reuse lwp_state.json, and allow forced refresh."""
+    stat_html = load_fixture("info_statistik.html")
+    new_stack_id = "BEEF"
+    new_header = INFO_HEADER.format(token=new_stack_id)
+    new_stat_code = f"0C000C2700000000000000{new_stack_id}020003000401"
+    new_overview = (
+        f'<html><a href="/settings_export.html?stack={new_header}">Info</a></html>'
+    )
+    new_discovery = (
+        "<html>"
+        f'<a href="/settings_export.html?stack={new_header},{new_stat_code}">'
+        "<h5>Statistik</h5></a>"
+        "</html>"
+    )
+
+    async with respx.mock:
+        disc_route = respx.get(
+            "http://10.10.1.225/settings_export.html",
+            params={"stack": _INFO_HEADER},
+        ).mock(return_value=httpx.Response(200, text=_DISCOVERY_HTML))
+        overview_route = respx.get("http://10.10.1.225/settings_export.html").mock(
+            return_value=httpx.Response(200, text=_OVERVIEW_HTML),
+        )
+
+        async with WebifConnection(
+            "10.10.1.225",
+            "user",
+            "pass",
+            request_delay=0.0,
+            storage_path=tmp_path,
+        ) as first_conn:
+            codes = await first_conn.discover()
+            assert codes["statistics"] == _STAT_CODE
+            assert overview_route.call_count == 1
+            assert disc_route.call_count == 1
+
+    # New instance loads lwp_state.json and makes ZERO discovery HTTP calls.
+    async with respx.mock(assert_all_called=False) as router:
+        stat_route = router.get(url__regex=re.compile(r".*0C000C27.*")).mock(
+            return_value=httpx.Response(200, text=stat_html),
+        )
+        async with WebifConnection(
+            "10.10.1.225",
+            "user",
+            "pass",
+            request_delay=0.0,
+            storage_path=tmp_path,
+        ) as second_conn:
+            cached = await second_conn.discover()
+            assert cached["statistics"] == _STAT_CODE
+            assert len(router.calls) == 0
+
+            data = await second_conn.update_all(["statistics"])
+            assert "statistics" in data
+            assert stat_route.call_count == 1
+
+    # Forced re-discovery overwrites lwp_state.json with new token and stack codes.
+    async with respx.mock:
+        respx.get(
+            "http://10.10.1.225/settings_export.html",
+            params={"stack": new_header},
+        ).mock(return_value=httpx.Response(200, text=new_discovery))
+        respx.get(url__regex=re.compile(r".*BEEF.*")).mock(
+            return_value=httpx.Response(200, text=stat_html),
+        )
+        respx.get("http://10.10.1.225/settings_export.html").mock(
+            return_value=httpx.Response(200, text=new_overview),
+        )
+
+        async with WebifConnection(
+            "10.10.1.225",
+            "user",
+            "pass",
+            request_delay=0.0,
+            storage_path=tmp_path,
+        ) as third_conn:
+            refreshed = await third_conn.update_all(
+                ["statistics"],
+                force_rediscover=True,
+            )
+            assert "statistics" in refreshed
+            assert third_conn._token == new_stack_id  # noqa: SLF001
+
+    saved = json.loads((tmp_path / "lwp_state.json").read_text(encoding="utf-8"))
+    assert saved["token"] == new_stack_id
+    assert saved["stack_codes"] == {"Statistik": new_stat_code}
+
+
+@pytest.mark.asyncio
+async def test_discover_closes_client_on_error(api: WebifConnection) -> None:
+    """discover() resets the HTTP client and propagates McuResourceError on failure."""
+    async with respx.mock:
+        respx.get("http://10.10.1.225/settings_export.html").mock(
+            return_value=httpx.Response(200, text="<html>no token</html>"),
+        )
+        with pytest.raises(McuResourceError, match="autodetect"):
+            await api.discover(force=True)
+        assert api._client is None  # noqa: SLF001

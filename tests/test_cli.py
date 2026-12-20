@@ -94,12 +94,15 @@ async def test_cli_live_mode_error_retry_and_critical_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise live update_all, inner retry on failure, and outer critical handler."""
-    calls = 0
+    calls: list[bool] = []
 
-    async def fake_update_all(_self: WebifConnection) -> dict[str, dict[str, str]]:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+    async def fake_update_all(
+        _self: WebifConnection,
+        *,
+        force_rediscover: bool = False,
+    ) -> dict[str, dict[str, str]]:
+        calls.append(force_rediscover)
+        if len(calls) == 1:
             return {"statistics": {"electrical_energy_day": "1.0"}}
         msg = "transient failure"
         raise RuntimeError(msg)
@@ -127,11 +130,12 @@ async def test_cli_live_mode_error_retry_and_critical_exit(
             "1",
             "--retry-interval",
             "1",
+            "--rediscover",
         ],
     )
     await _main(args)
 
-    assert calls == 2  # noqa: PLR2004
+    assert calls == [True, False]
     assert sleep_calls == 2  # noqa: PLR2004
 
 
