@@ -78,7 +78,7 @@ def test_const_heating_circuit_mappings() -> None:
 @pytest.mark.asyncio
 async def test_public_exports_and_version_sync(api: WebifConnection) -> None:
     """Top-level exports and User-Agent stay synchronized with package version."""
-    assert __version__ == "0.1.5"
+    assert __version__ == "0.2.0"
     user_agent = api._headers["User-Agent"]  # noqa: SLF001
     assert user_agent == f"Mozilla/5.0 Weishaupt-Webif-API/{__version__}"
     assert normalize_webif_category("Statistik") == "statistics"
@@ -709,7 +709,7 @@ def test_version_fallback_when_package_not_found(
 
     monkeypatch.setattr(importlib.metadata, "version", raise_not_found)
     reloaded = importlib.reload(version_mod)
-    assert reloaded.__version__ == "0.1.5"
+    assert reloaded.__version__ == "0.2.0"
 
     monkeypatch.undo()
     importlib.reload(version_mod)
