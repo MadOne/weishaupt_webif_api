@@ -41,6 +41,7 @@ _LOGGER = logging.getLogger(__name__)
 
 MAX_STATS_REQS = 100
 MAX_CONSECUTIVE_INTEGRITY_FAILURES = 3
+DEFAULT_MAX_REQUESTS_PER_UPDATE = 7
 HTTP_OK = 200
 
 _REVERSE_CATEGORY_MAP: dict[str, str] = {
@@ -98,6 +99,7 @@ class WebifConnection:
         cooldown_delay: float = 15.0,
         storage_path: str | Path | None = None,
         stack_requests: bool = False,
+        max_requests_per_update: int | None = DEFAULT_MAX_REQUESTS_PER_UPDATE,
     ) -> None:
         """Initialize the connection.
 
@@ -109,11 +111,17 @@ class WebifConnection:
         :param cooldown_delay: Cooldown penalty after failure in seconds.
         :param stack_requests: Combine multiple small categories into one
             stacked HTTP request when supported by the device firmware.
+        :param max_requests_per_update: Maximum HTTP wire sends (including
+            redirects, login, and retry) allowed per ``update_all()`` or
+            ``discover()`` cycle, or ``None`` for unlimited.
         """
         self._ip = ip
         self._username = user
         self._password = password
         self._stack_requests = stack_requests
+        self._max_requests_per_update = max_requests_per_update
+        self._requests_sent = 0
+        self._budget_active = False
         self._token: str | None = None
         self._stack_codes: dict[str, str] = {}
         self._consecutive_integrity_failures = 0
@@ -257,7 +265,22 @@ class WebifConnection:
 
             self._client = await asyncio.to_thread(_create_client)
 
+        hooks = self._client.event_hooks["request"]
+        if self._count_wire_request not in hooks:
+            hooks.append(self._count_wire_request)
+
         return self._client
+
+    async def _count_wire_request(self, _request: httpx.Request) -> None:
+        """Enforce the per-update HTTP request budget before each wire send."""
+        if (
+            self._budget_active
+            and self._max_requests_per_update is not None
+            and self._requests_sent >= self._max_requests_per_update
+        ):
+            msg = "WebIF request limit reached"
+            raise WeishauptWebifError(msg)
+        self._requests_sent += 1
 
     async def __aenter__(self) -> Self:
         """Support async context manager."""
@@ -322,6 +345,16 @@ class WebifConnection:
     def stack_requests(self) -> bool:
         """Return whether multi-category request stacking is enabled by default."""
         return self._stack_requests
+
+    @property
+    def max_requests_per_update(self) -> int | None:
+        """Return the maximum wire HTTP requests allowed per update cycle."""
+        return self._max_requests_per_update
+
+    @property
+    def requests_sent(self) -> int:
+        """Return the number of wire HTTP requests sent in the last cycle."""
+        return self._requests_sent
 
     async def _close_client(self) -> None:
         """Close and clear the underlying HTTP client."""
@@ -711,11 +744,15 @@ class WebifConnection:
         if not self._initialized:
             await self._load_state()
 
+        self._requests_sent = 0
+        self._budget_active = True
         try:
             await self._ensure_discovery(force=force)
         except Exception:
             await self._close_client()
             raise
+        finally:
+            self._budget_active = False
 
         return {
             normalize_webif_category(raw_category): code
@@ -843,6 +880,8 @@ class WebifConnection:
 
         self._values.setdefault("Info", {})
         use_stack = self._stack_requests if stack is None else stack
+        self._requests_sent = 0
+        self._budget_active = True
 
         try:
             await self._ensure_discovery(force=force_rediscover)
@@ -890,6 +929,9 @@ class WebifConnection:
             )
             await self._close_client()
             raise
+
+        finally:
+            self._budget_active = False
 
         return cycle_results
 

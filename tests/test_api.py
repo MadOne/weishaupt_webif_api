@@ -1169,7 +1169,9 @@ async def test_stacked_request_edge_cases(
         # All requested codes missing -> no HTTP calls, McuResourceError.
         async with respx.mock(assert_all_called=False) as router:
             with pytest.raises(McuResourceError):
-                await conn.update_all(["heating_circuit1", "electric_heater"], stack=True)
+                await conn.update_all(
+                    ["heating_circuit1", "electric_heater"], stack=True
+                )
             assert len(router.calls) == 0
 
         # Only 1 of 2 requested codes present -> delegates to single-category fetch.
@@ -1230,3 +1232,87 @@ async def test_stacked_request_edge_cases(
             )
             assert partial == {"heating_circuit1": {"outside_temperature": "11.5"}}
             assert conn.cooldown_remaining > 0.0
+
+
+@pytest.mark.asyncio
+async def test_request_budget_stops_redirect_loop_and_resets_per_poll(
+    tmp_path: Path,
+) -> None:
+    """Stop before the 8th wire send across redirects and reset on next cycle."""
+    sent: list[str] = []
+
+    def redirect(request: httpx.Request) -> httpx.Response:
+        sent.append(request.method)
+        return httpx.Response(302, headers={"Location": "/again"})
+
+    conn = WebifConnection(
+        "example.invalid",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=0.0,
+        storage_path=tmp_path,
+    )
+    assert conn.max_requests_per_update == 7  # noqa: PLR2004
+    conn._initialized = True  # noqa: SLF001
+    conn._token = _STACK_ID  # noqa: SLF001
+    conn._stack_codes = {"Waermepumpe": _WP_CODE}  # noqa: SLF001
+
+    for poll in (1, 2):
+        async with httpx.AsyncClient(
+            base_url="http://example.invalid",
+            transport=httpx.MockTransport(redirect),
+            follow_redirects=True,
+        ) as http:
+            conn._client = http  # noqa: SLF001
+            with pytest.raises(WeishauptWebifError, match="request limit"):
+                await conn.update_all(["heat_pump"])
+        assert len(sent) == 7 * poll
+        assert conn.requests_sent == 7  # noqa: PLR2004
+
+
+@pytest.mark.asyncio
+async def test_login_replay_counts_against_request_budget(tmp_path: Path) -> None:
+    """Authentication and replay share the same wire request budget."""
+    sent: list[str] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        sent.append(request.method)
+        if len(sent) == 1:
+            return httpx.Response(200, text='<input name="pass">')
+        if request.method == "POST":
+            return httpx.Response(303, headers={"Location": "/home.html"})
+        if request.url.path == "/home.html":
+            return httpx.Response(200, text="Home")
+        return httpx.Response(
+            200,
+            text=(
+                '<div class="col-3"></div>' * 2
+                + '<div class="col-3"><div class="nav-link browseobj">'
+                + "<h5>Vorlauftemperatur</h5>35 °C</div></div>"
+            ),
+        )
+
+    conn = WebifConnection(
+        "example.invalid",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=0.0,
+        storage_path=tmp_path,
+    )
+    conn._initialized = True  # noqa: SLF001
+    conn._token = _STACK_ID  # noqa: SLF001
+    conn._stack_codes = {"Waermepumpe": _WP_CODE}  # noqa: SLF001
+
+    async with httpx.AsyncClient(
+        base_url="http://example.invalid",
+        transport=httpx.MockTransport(serve),
+        follow_redirects=True,
+    ) as http:
+        conn._client = http  # noqa: SLF001
+        result = await conn.update_all(["heat_pump"])
+
+    assert result["heat_pump"]["flow_temperature"] == "35"
+    assert sent == ["GET", "POST", "GET", "GET"]
+    assert conn.requests_sent == 4  # noqa: PLR2004
