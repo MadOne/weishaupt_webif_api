@@ -7,7 +7,7 @@ A Python library for interacting asynchronously with the Weishaupt heating syste
 - **Asynchronous Design**: Built on `httpx` and `asyncio` for non-blocking I/O.
 - **Selective Updates**: Fetch only the categories you need (e.g., `"statistics"`, `"heating_circuit1"`) to minimize load on the device's MCU.
 - **Persistence**: Automatically manages session cookies and internal state (cooldowns, discovered token, and stack codes) across restarts using atomic local storage.
-- **Rate-Limited Sequential Polling & Auto-Discovery**: Automatically discovers the device-specific token and per-category stack codes at runtime, and serializes HTTP requests with configurable breather and cooldown delays to protect the hardware interface.
+- **Rate-Limited Polling, Optional Stacking & Auto-Discovery**: Automatically discovers the device-specific token and per-category stack codes at runtime, serializes HTTP requests with configurable breather and cooldown delays, and supports optional multi-category request stacking (`stack_requests=True` / `stack=True`) on compatible firmware.
 - **Robust Error Handling**: Detects session expiration, login redirections, timeouts, and MCU resource errors.
 - **Mock Mode**: Access real-world sample data without polling the device—perfect for developing Home Assistant integrations.
 - **CLI Monitor**: A built-in command-line tool to monitor your heat pump telemetry in real-time.

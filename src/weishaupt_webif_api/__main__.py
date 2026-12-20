@@ -45,6 +45,7 @@ async def _main(args: argparse.Namespace) -> None:
             request_delay=args.request_delay,
             cooldown_delay=args.cooldown_delay,
             storage_path=storage_path,
+            stack_requests=args.stack_requests,
         ) as con:
             try:
                 force_rediscover = bool(args.rediscover)
@@ -181,6 +182,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--rediscover",
         action="store_true",
         help="Force fresh token and stack-code discovery on startup",
+    )
+    parser.add_argument(
+        "--stack-requests",
+        action="store_true",
+        help="Combine multiple non-heat_pump categories into one stacked request",
     )
     return parser
 

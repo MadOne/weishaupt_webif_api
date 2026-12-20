@@ -19,9 +19,10 @@ def test_parse_args_mock_defaults_credentials(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.delenv("WEISHAUPT_USER", raising=False)
     monkeypatch.delenv("WEISHAUPT_PASSWORD", raising=False)
 
-    args = _parse_args(["--mock"])
+    args = _parse_args(["--mock", "--stack-requests"])
 
     assert args.mock is True
+    assert args.stack_requests is True
     assert args.ip == "mock"
     assert args.user == "mock"
     assert args.password == "mock"  # noqa: S105

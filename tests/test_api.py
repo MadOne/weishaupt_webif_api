@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 import respx
+from bs4 import BeautifulSoup
 
 import weishaupt_webif_api._version as version_mod
 from weishaupt_webif_api import (
@@ -1070,3 +1071,162 @@ async def test_count_mismatch_does_not_trigger_cooldown(tmp_path: Path) -> None:
 
         assert result == {"heating_circuit1": {"outside_temperature": "11.5"}}
         assert conn.cooldown_remaining == 0.0
+
+
+@pytest.mark.asyncio
+async def test_stacked_requests_batch_small_categories_and_isolate_heat_pump(
+    tmp_path: Path,
+    load_fixture: Callable[[str], str],
+) -> None:
+    """stack_requests=True combines non-heat_pump categories into one stacked GET."""
+    hk1_soup = BeautifulSoup(load_fixture("info_hk1.html"), "html.parser")
+    wez_soup = BeautifulSoup(load_fixture("info_2wez.html"), "html.parser")
+    stat_soup = BeautifulSoup(load_fixture("info_statistik.html"), "html.parser")
+    wp_html = load_fixture("info_wp.html")
+
+    hk1_col = str(hk1_soup.find_all("div", class_="col-3")[2])
+    wez_col = str(wez_soup.find_all("div", class_="col-3")[2])
+    stat_col = str(stat_soup.find_all("div", class_="col-3")[2])
+    stacked_html = (
+        '<html><div class="col-3"></div><div class="col-3"></div>'
+        f"{hk1_col}{wez_col}{stat_col}</html>"
+    )
+    expected_stack = f"{_INFO_HEADER},{_HK1_CODE},{_WEZ_CODE},{_STAT_CODE}"
+
+    async with WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=0.0,
+        storage_path=tmp_path,
+        stack_requests=True,
+    ) as conn:
+        assert conn.stack_requests is True
+        conn._token = _STACK_ID  # noqa: SLF001
+        conn._stack_codes = {  # noqa: SLF001
+            "Heizkreis1": _HK1_CODE,
+            "2WEZ": _WEZ_CODE,
+            "Statistik": _STAT_CODE,
+            "Waermepumpe": _WP_CODE,
+        }
+
+        async with respx.mock:
+            stacked_route = respx.get(
+                "http://10.10.1.225/settings_export.html",
+                params={"stack": expected_stack},
+            ).mock(return_value=httpx.Response(200, text=stacked_html))
+            wp_route = respx.get(
+                "http://10.10.1.225/settings_export.html",
+                params={"stack": f"{_INFO_HEADER},{_WP_CODE}"},
+            ).mock(return_value=httpx.Response(200, text=wp_html))
+
+            data = await conn.update_all()
+
+        assert stacked_route.call_count == 1
+        assert wp_route.call_count == 1
+        assert set(data) == {
+            "heating_circuit1",
+            "electric_heater",
+            "statistics",
+            "heat_pump",
+        }
+        assert conn.get_value("heating_circuit1", "outside_temperature") == "11.5"
+        assert conn.get_value("electric_heater", "status") == "0"
+        assert conn.get_value("statistics", "electrical_energy_day") == "0.423"
+        assert conn.get_value("heat_pump", "flow_temperature") == "51.5"
+
+
+@pytest.mark.asyncio
+async def test_stacked_request_edge_cases(
+    tmp_path: Path,
+    load_fixture: Callable[[str], str],
+) -> None:
+    """Cover missing codes, single-present fallback, HTTP 500, short cols, partial."""
+    stat_html = load_fixture("info_statistik.html")
+    partial_hk1_col = (
+        '<div class="col-3">'
+        '<div class="nav-link browseobj"><h5>Außentemperatur</h5>11.5 °C</div>'
+        "</div>"
+    )
+    empty_col = '<div class="col-3"></div>'
+    partial_stacked_html = (
+        '<html><div class="col-3"></div><div class="col-3"></div>'
+        f"{partial_hk1_col}{empty_col}</html>"
+    )
+
+    async with WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=15.0,
+        storage_path=tmp_path,
+    ) as conn:
+        conn._token = _STACK_ID  # noqa: SLF001
+        conn._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
+
+        # All requested codes missing -> no HTTP calls, McuResourceError.
+        async with respx.mock(assert_all_called=False) as router:
+            with pytest.raises(McuResourceError):
+                await conn.update_all(["heating_circuit1", "electric_heater"], stack=True)
+            assert len(router.calls) == 0
+
+        # Only 1 of 2 requested codes present -> delegates to single-category fetch.
+        async with respx.mock:
+            single_route = respx.get(
+                "http://10.10.1.225/settings_export.html",
+                params={"stack": f"{_INFO_HEADER},{_STAT_CODE}"},
+            ).mock(return_value=httpx.Response(200, text=stat_html))
+            res = await conn.update_all(["heating_circuit1", "statistics"], stack=True)
+            assert single_route.call_count == 1
+            assert set(res) == {"statistics"}
+
+        conn._stack_codes = {  # noqa: SLF001
+            "Heizkreis1": _HK1_CODE,
+            "Statistik": _STAT_CODE,
+        }
+        stacked_param = f"{_INFO_HEADER},{_HK1_CODE},{_STAT_CODE}"
+
+        # Non-200 HTTP response on stacked request.
+        async with respx.mock:
+            respx.get(
+                "http://10.10.1.225/settings_export.html",
+                params={"stack": stacked_param},
+            ).mock(return_value=httpx.Response(500, text="err"))
+            with pytest.raises(McuResourceError):
+                await conn.update_all(["heating_circuit1", "statistics"], stack=True)
+
+        # Insufficient columns triggers cooldown penalty.
+        async with respx.mock:
+            respx.get(
+                "http://10.10.1.225/settings_export.html",
+                params={"stack": stacked_param},
+            ).mock(
+                return_value=httpx.Response(
+                    200,
+                    text="<html>" + '<div class="col-3"></div>' * 3 + "</html>",
+                ),
+            )
+            with pytest.raises(McuResourceError):
+                await conn.update_all(["heating_circuit1", "statistics"], stack=True)
+            assert conn.cooldown_remaining > 0.0
+
+        # Partial stacked response: 1 col has partial count, 1 col has 0 values.
+        conn._cooldown_until = 0.0  # noqa: SLF001
+        conn._token = _STACK_ID  # noqa: SLF001
+        conn._stack_codes = {  # noqa: SLF001
+            "Heizkreis1": _HK1_CODE,
+            "Statistik": _STAT_CODE,
+        }
+        async with respx.mock:
+            respx.get(
+                "http://10.10.1.225/settings_export.html",
+                params={"stack": stacked_param},
+            ).mock(return_value=httpx.Response(200, text=partial_stacked_html))
+            partial = await conn.update_all(
+                ["heating_circuit1", "statistics"],
+                stack=True,
+            )
+            assert partial == {"heating_circuit1": {"outside_temperature": "11.5"}}
+            assert conn.cooldown_remaining > 0.0

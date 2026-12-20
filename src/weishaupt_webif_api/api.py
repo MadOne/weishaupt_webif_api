@@ -97,6 +97,7 @@ class WebifConnection:
         request_delay: float = 10.0,
         cooldown_delay: float = 15.0,
         storage_path: str | Path | None = None,
+        stack_requests: bool = False,
     ) -> None:
         """Initialize the connection.
 
@@ -106,10 +107,13 @@ class WebifConnection:
         :param storage_path: Optional path for storing cookies and state files.
         :param request_delay: Breather delay between requests in seconds.
         :param cooldown_delay: Cooldown penalty after failure in seconds.
+        :param stack_requests: Combine multiple small categories into one
+            stacked HTTP request when supported by the device firmware.
         """
         self._ip = ip
         self._username = user
         self._password = password
+        self._stack_requests = stack_requests
         self._token: str | None = None
         self._stack_codes: dict[str, str] = {}
         self._consecutive_integrity_failures = 0
@@ -313,6 +317,11 @@ class WebifConnection:
     def cooldown_remaining(self) -> float:
         """Return the remaining active cooldown duration in seconds."""
         return max(0.0, self._cooldown_until - time.monotonic())
+
+    @property
+    def stack_requests(self) -> bool:
+        """Return whether multi-category request stacking is enabled by default."""
+        return self._stack_requests
 
     async def _close_client(self) -> None:
         """Close and clear the underlying HTTP client."""
@@ -737,11 +746,76 @@ class WebifConnection:
         msg = f"All requested WebIF categories failed: {requested}"
         raise McuResourceError(msg)
 
+    @staticmethod
+    def _build_batches(requested: list[str]) -> list[list[str]]:
+        """Group requested categories into safe stacked batches.
+
+        ``heat_pump`` stays in its own single-category batch because it has
+        substantially more entries than other sections; remaining categories
+        are stacked together in caller order.
+        """
+        other = [cat for cat in requested if cat != "heat_pump"]
+        batches: list[list[str]] = []
+        if other:
+            batches.append(other)
+        if "heat_pump" in requested:
+            batches.append(["heat_pump"])
+        return batches
+
+    async def _poll_requested(
+        self,
+        requested: list[str],
+        info_header: str,
+        *,
+        use_stack: bool,
+    ) -> tuple[dict[str, dict[str, str | None]], int]:
+        """Fetch all requested categories (stacked or individually) and update cache."""
+        cycle_results: dict[str, dict[str, str | None]] = {}
+        cycle_integrity_failures = 0
+
+        batches = (
+            self._build_batches(requested)
+            if use_stack
+            else [[category] for category in requested]
+        )
+
+        for batch in batches:
+            prev_integrity = self._consecutive_integrity_failures
+            if len(batch) == 1:
+                section_data = await self._fetch_category_data(batch[0], info_header)
+                fetched: dict[str, dict[str, str | None]] = (
+                    {batch[0]: section_data} if section_data else {}
+                )
+            else:
+                fetched = await self._fetch_stacked_categories(batch, info_header)
+
+            batch_integrity_delta = (
+                self._consecutive_integrity_failures - prev_integrity
+            )
+            failed_in_batch = 0
+
+            for category in batch:
+                cat_data = fetched.get(category)
+                if cat_data:
+                    self._consecutive_integrity_failures = 0
+                    self._values["Info"][category] = cat_data
+                    cycle_results[category] = cat_data
+                    self._stats["successes"] += 1
+                else:
+                    self._values["Info"].pop(category, None)
+                    failed_in_batch += 1
+
+            if failed_in_batch and batch_integrity_delta > 0:
+                cycle_integrity_failures += failed_in_batch
+
+        return cycle_results, cycle_integrity_failures
+
     async def update_all(
         self,
         categories: list[str] | None = None,
         *,
         force_rediscover: bool = False,
+        stack: bool | None = None,
     ) -> dict[str, dict[str, str | None]]:
         """Fetch and update data categories from the heat pump.
 
@@ -749,7 +823,9 @@ class WebifConnection:
         ``heat_pump`` or ``statistics``. When ``categories`` is ``None``,
         only the categories discovered on this device are polled. Pass
         ``force_rediscover=True`` to ignore persisted token/stack codes and
-        re-discover them from the device.
+        re-discover them from the device. Pass ``stack=True`` (or initialize
+        with ``stack_requests=True``) to combine multiple non-``heat_pump``
+        categories into a single stacked HTTP request.
 
         Returns a dict containing only the categories that succeeded during
         the current cycle. Any requested category that fails in this cycle is
@@ -766,7 +842,7 @@ class WebifConnection:
             await self._load_state()
 
         self._values.setdefault("Info", {})
-        cycle_results: dict[str, dict[str, str | None]] = {}
+        use_stack = self._stack_requests if stack is None else stack
 
         try:
             await self._ensure_discovery(force=force_rediscover)
@@ -784,24 +860,11 @@ class WebifConnection:
                 token=self._token,
             )
 
-            cycle_integrity_failures = 0
-
-            for category in requested:
-                prev_integrity = self._consecutive_integrity_failures
-                section_data = await self._fetch_category_data(
-                    category,
-                    info_header,
-                )
-
-                if section_data:
-                    self._consecutive_integrity_failures = 0
-                    self._values["Info"][category] = section_data
-                    cycle_results[category] = section_data
-                    self._stats["successes"] += 1
-                else:
-                    self._values["Info"].pop(category, None)
-                    if self._consecutive_integrity_failures > prev_integrity:
-                        cycle_integrity_failures += 1
+            cycle_results, cycle_integrity_failures = await self._poll_requested(
+                requested,
+                info_header,
+                use_stack=use_stack,
+            )
 
             if not cycle_results:
                 await self._handle_failed_cycle(requested, cycle_integrity_failures)
@@ -914,6 +977,90 @@ class WebifConnection:
             )
 
         return section_data
+
+    async def _fetch_stacked_categories(
+        self,
+        categories: list[str],
+        info_header: str,
+    ) -> dict[str, dict[str, str | None]]:
+        """Fetch and parse multiple categories in a single stacked WebIF request."""
+        present: list[tuple[str, str, str]] = []
+        for category in categories:
+            raw_category = denormalize_webif_category(category)
+            code = self._stack_codes.get(raw_category)
+            if code is None:
+                _LOGGER.warning(
+                    "No discovered stack code for '%s'; skipping in stacked request",
+                    category,
+                )
+                continue
+            present.append((category, raw_category, code))
+
+        if not present:
+            return {}
+
+        if len(present) == 1:
+            single_cat = present[0][0]
+            single_data = await self._fetch_category_data(single_cat, info_header)
+            return {single_cat: single_data} if single_data else {}
+
+        stack_string = ",".join([info_header, *(code for _, _, code in present)])
+        response = await self._request(
+            "GET",
+            f"/settings_export.html?stack={stack_string}",
+        )
+
+        if response.status_code != HTTP_OK:
+            _LOGGER.warning(
+                "WebIF returned HTTP %s for stacked request %s; skipping this cycle",
+                response.status_code,
+                [cat for cat, _, _ in present],
+            )
+            return {}
+
+        soup = BeautifulSoup(markup=response.text, features="html.parser")
+        cols = _find_tags(soup, "div", class_="col-3")
+        required_cols = (MIN_DATA_COLUMNS - 1) + len(present)
+
+        if len(cols) < required_cols:
+            await self._record_integrity_failure()
+            _LOGGER.warning(
+                "Incomplete stacked WebIF page for %s: got %d column(s), "
+                "expected at least %d (device firmware may not support stacking).",
+                [cat for cat, _, _ in present],
+                len(cols),
+                required_cols,
+            )
+            return {}
+
+        results: dict[str, dict[str, str | None]] = {}
+        for idx, (category, raw_category, _) in enumerate(present):
+            section_data = self._get_values(cols[idx + (MIN_DATA_COLUMNS - 1)])
+            found = len(section_data)
+            expected = EXPECTED_COUNTS.get(raw_category, 0)
+
+            if found == 0:
+                await self._record_integrity_failure()
+                _LOGGER.warning(
+                    "No values parsed for '%s' in stacked response (token '%s'); "
+                    "skipping",
+                    category,
+                    self._token,
+                )
+                continue
+
+            if expected and found != expected:
+                _LOGGER.debug(
+                    "Section [%s]: %d entries (reference device has %d); "
+                    "keeping all parsed values",
+                    category,
+                    found,
+                    expected,
+                )
+
+            results[category] = section_data
+
+        return results
 
     async def update_all_mock(
         self,
