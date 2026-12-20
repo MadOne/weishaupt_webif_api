@@ -488,3 +488,38 @@ async def test_stats_increment(api: WebifConnection) -> None:
         assert api.stats["requests"] == 1
         assert api.stats["successes"] == 0
         assert api.stats["integrity_failures"] == 1
+
+
+@pytest.mark.asyncio
+async def test_autodetect_token_splits_delimiters_and_validates_hex(
+    api: WebifConnection,
+) -> None:
+    """Autodetection splits stack on ',' and '&' and rejects non-hex tokens."""
+    invalid_stack_id = "ZZZZ"
+    invalid_header = INFO_HEADER.format(token=invalid_stack_id)
+    html = (
+        "<html>"
+        f'<a href="/settings_export.html?stack={invalid_header}&foo=1">Bad</a>'
+        f'<a href="/settings_export.html?stack={_INFO_HEADER},{_STAT_CODE}&x=2">Ok</a>'
+        "</html>"
+    )
+    async with respx.mock:
+        respx.get("http://10.10.1.225/settings_export.html").mock(
+            return_value=httpx.Response(200, text=html),
+        )
+
+        token = await api._autodetect_token()  # noqa: SLF001
+
+    assert token == _STACK_ID
+
+
+@pytest.mark.asyncio
+async def test_update_all_mock_matches_live_none_normalization(
+    api: WebifConnection,
+) -> None:
+    """Mock updates use the same '--' -> None normalization and sync postprocessing."""
+    data = await api.update_all_mock(["heating_circuit", "heat_pump"])
+
+    assert data["heating_circuit"]["flow_target_temperature"] is None
+    assert data["heat_pump"]["fault_message"] is None
+    assert data["heat_pump"]["flow_temperature"] == "63.0"

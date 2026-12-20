@@ -14,14 +14,24 @@ import httpx
 from bs4 import BeautifulSoup
 from bs4.element import Tag
 
-from .const import EXPECTED_COUNTS, INFO_HEADER, NAV_LABEL_TO_CATEGORY, UNITS, Info
+from .const import (
+    EXPECTED_COUNTS,
+    INFO_HEADER,
+    MIN_DATA_COLUMNS,
+    MIN_STACK_LENGTH,
+    NAV_LABEL_TO_CATEGORY,
+    TOKEN_END,
+    TOKEN_HEX_RE,
+    TOKEN_START,
+    UNIT_SUFFIX_RE,
+    Info,
+)
 from .exceptions import (
     ConnectionTimeoutError,
     McuResourceError,
     SessionExpiredError,
     WeishauptWebifError,
 )
-
 from .translation import WEBIF_CATEGORY_MAP, WEBIF_KEY_MAP
 
 _LOGGER = logging.getLogger(__name__)
@@ -29,6 +39,19 @@ _LOGGER = logging.getLogger(__name__)
 MAX_STATS_REQS = 100
 MAX_CONSECUTIVE_INTEGRITY_FAILURES = 3
 HTTP_OK = 200
+
+_REVERSE_CATEGORY_MAP: dict[str, str] = {
+    normalized: raw for raw, normalized in WEBIF_CATEGORY_MAP.items()
+}
+
+
+def _normalize_raw_value(raw_value: str) -> str | None:
+    """Strip a trailing measurement unit from numeric strings and map '--' to None."""
+    cleaned = raw_value.strip()
+    if cleaned == "--":
+        return None
+    match = UNIT_SUFFIX_RE.match(cleaned)
+    return match.group(1) if match else cleaned
 
 
 class WebifConnection:
@@ -65,6 +88,7 @@ class WebifConnection:
         self._token: str | None = None
         self._stack_codes: dict[str, str] = {}
         self._consecutive_integrity_failures = 0
+        self._warned_unknown_keys: set[str] = set()
         _LOGGER.debug("WebIF connection initialized with token")
         self._storage_path = Path(storage_path) if storage_path else Path.cwd()
 
@@ -75,7 +99,7 @@ class WebifConnection:
         self._last_request_time: float | None = None
         self._cooldown_until = 0.0
         self._base_url = f"http://{self._ip}"
-        self._values: dict[str, dict[str, dict[str, str]]] = {}
+        self._values: dict[str, dict[str, dict[str, str | None]]] = {}
         self._initialized = False
         self._stats = {
             "requests": 0,
@@ -522,15 +546,21 @@ class WebifConnection:
         )
 
         for link in soup.find_all("a"):
+            if not isinstance(link, Tag):
+                continue
+
             href = str(link.get("href", ""))
 
             if "settings_export.html?stack=" not in href:
                 continue
 
-            stack = href.split("stack=", 1)[-1].strip()
+            raw_stack = href.split("stack=", 1)[-1].strip()
+            stack = raw_stack.split("&", 1)[0].split(",", 1)[0].strip()
 
-            if len(stack) >= 38:
-                token = stack[22:26]
+            if len(stack) >= MIN_STACK_LENGTH:
+                token = stack[TOKEN_START:TOKEN_END]
+                if not TOKEN_HEX_RE.fullmatch(token):
+                    continue
 
                 self._stats["successes"] += 1
 
@@ -652,7 +682,7 @@ class WebifConnection:
     async def update_all(
         self,
         categories: list[str] | None = None,
-    ) -> dict[str, dict[str, str]]:
+    ) -> dict[str, dict[str, str | None]]:
         """Fetch and update data categories from the heat pump.
 
         Categories use the normalized API names, for example
@@ -674,7 +704,7 @@ class WebifConnection:
             await self._load_state()
 
         self._values.setdefault("Info", {})
-        cycle_results: dict[str, dict[str, str]] = {}
+        cycle_results: dict[str, dict[str, str | None]] = {}
 
         try:
             await self._ensure_discovery()
@@ -719,7 +749,7 @@ class WebifConnection:
                 self._token,
             )
 
-            await self._postprocess_values()
+            self._postprocess_values()
 
         except Exception as err:
             _LOGGER.warning(
@@ -742,7 +772,7 @@ class WebifConnection:
         self,
         category: str,
         info_header: str,
-    ) -> dict[str, str] | None:
+    ) -> dict[str, str | None] | None:
         """Fetch and parse HTML data for a single WebIF category."""
         raw_category = denormalize_webif_category(category)
 
@@ -779,15 +809,16 @@ class WebifConnection:
             class_="col-3",
         )
 
-        if len(cols) < 3:
+        if len(cols) < MIN_DATA_COLUMNS:
             self._stats["integrity_failures"] += 1
             self._consecutive_integrity_failures += 1
 
             _LOGGER.warning(
                 "Incomplete WebIF page for '%s': got %d column(s), "
-                "expected at least 3. This just happens sometimes.",
+                "expected at least %d. This just happens sometimes.",
                 category,
                 len(cols),
+                MIN_DATA_COLUMNS,
             )
 
             return None
@@ -822,7 +853,7 @@ class WebifConnection:
     async def update_all_mock(
         self,
         categories: list[str] | None = None,
-    ) -> dict[str, dict[str, str]]:
+    ) -> dict[str, dict[str, str | None]]:
         """Return realistic data from a provided sample without polling.
 
         Categories use the normalized API names.
@@ -843,7 +874,7 @@ class WebifConnection:
             normalized_category = normalize_webif_category(raw_category)
             self._values["Info"][normalized_category] = section_data
 
-        await self._postprocess_values()
+        self._postprocess_values()
         return self._values["Info"]
 
     def _validate_categories(
@@ -980,14 +1011,14 @@ class WebifConnection:
             },
         }
 
-    def _get_values(self, soup: Tag) -> dict[str, str]:
+    def _get_values(self, soup: Tag) -> dict[str, str | None]:
         """Parse and normalize parameter names and values from HTML."""
         soup_links = soup.find_all(
             name="div",
             class_="nav-link browseobj",
         )
 
-        values: dict[str, str] = {}
+        values: dict[str, str | None] = {}
 
         for item in soup_links:
             if not isinstance(item, Tag):
@@ -999,22 +1030,22 @@ class WebifConnection:
                 continue
 
             raw_key = h5_tag.text.strip()
-            key = normalize_webif_key(raw_key)
+            key = WEBIF_KEY_MAP.get(raw_key)
+            if key is None:
+                if raw_key not in self._warned_unknown_keys:
+                    self._warned_unknown_keys.add(raw_key)
+                    _LOGGER.warning(
+                        "Unknown WebIF key %r in section; skipping", raw_key
+                    )
+                continue
 
-            value = "".join(
+            raw_value = "".join(
                 item.find_all(
                     string=True,
                     recursive=False,
                 ),
             )
-
-            for unit in UNITS:
-                value = value.replace(
-                    unit,
-                    "",
-                ).strip()
-
-            values[key] = value
+            values[key] = _normalize_raw_value(raw_value)
 
         return values
 
@@ -1032,11 +1063,11 @@ class WebifConnection:
                 _LOGGER.exception("Unknown WebIF mock key: %r", key)
                 raise
 
-            result[normalized_key] = None if value == "--" else value
+            result[normalized_key] = _normalize_raw_value(value)
 
         return result
 
-    async def _postprocess_values(self) -> None:
+    def _postprocess_values(self) -> None:
         """Safely clean up normalized values after fetching."""
         _LOGGER.debug(
             "Starting post processing of values",
@@ -1067,7 +1098,7 @@ class WebifConnection:
             )
             wp_info["target_power"] = "0"
 
-        if wp_info.get("request") == "--":
+        if "request" in wp_info and wp_info["request"] in (None, "--"):
             _LOGGER.debug(
                 "Setting request to 0",
             )
@@ -1110,13 +1141,11 @@ def normalize_webif_category(category: str) -> str:
 
 def denormalize_webif_category(category: str) -> str:
     """Convert a normalized API category to its raw WebIF name."""
-    for raw_category, normalized_category in WEBIF_CATEGORY_MAP.items():
-        if normalized_category == category:
-            return raw_category
-
-    raise WeishauptWebifError(
-        f"Unknown normalized WebIF category: {category!r}",
-    )
+    try:
+        return _REVERSE_CATEGORY_MAP[category]
+    except KeyError as err:
+        msg = f"Unknown normalized WebIF category: {category!r}"
+        raise WeishauptWebifError(msg) from err
 
 
 def normalize_webif_key(key: str) -> str:

@@ -1,6 +1,7 @@
 """Constants and formatters for the Weishaupt WebIF API."""
 
 import logging
+import re
 from typing import ClassVar
 
 
@@ -33,7 +34,15 @@ class ColoredFormatter(logging.Formatter):
         return formatter.format(record)
 
 
-UNITS = ["m3/h", " KWh", " KW", " °C", " BAR", " rpm", " %", " K", " h"]
+UNIT_SUFFIX_RE = re.compile(
+    r"^([+-]?\d+(?:[.,]\d+)?)\s*(?:m3/h|KWh|KW|°C|BAR|rpm|%|K|h)$",
+)
+
+MIN_STACK_LENGTH = 38
+TOKEN_START = 22
+TOKEN_END = 26
+MIN_DATA_COLUMNS = 3
+TOKEN_HEX_RE = re.compile(r"^[0-9A-Fa-f]{4}$")
 
 # The 4-hex-digit token in these stack strings is device specific (it appears
 # in the WebIF page's own navigation links / address bar). It is substituted at
