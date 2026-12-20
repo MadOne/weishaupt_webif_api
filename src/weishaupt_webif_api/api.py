@@ -30,6 +30,7 @@ from .const import (
 )
 from .exceptions import (
     ConnectionTimeoutError,
+    CooldownActiveError,
     McuResourceError,
     SessionExpiredError,
     WeishauptWebifError,
@@ -102,6 +103,7 @@ class WebifConnection:
         storage_path: str | Path | None = None,
         stack_requests: bool = False,
         max_requests_per_update: int | None = DEFAULT_MAX_REQUESTS_PER_UPDATE,
+        wait_on_cooldown: bool = True,
     ) -> None:
         """Initialize the connection.
 
@@ -116,12 +118,16 @@ class WebifConnection:
         :param max_requests_per_update: Maximum HTTP wire sends (including
             redirects, login, and retry) allowed per ``update_all()`` or
             ``discover()`` cycle, or ``None`` for unlimited.
+        :param wait_on_cooldown: When ``True`` (default), sleep until an active
+            cooldown expires. When ``False``, raise ``CooldownActiveError``
+            immediately so callers can skip the poll without blocking.
         """
         self._ip, self._base_url = self._normalize_host(ip)
         self._username = user
         self._password = password
         self._stack_requests = stack_requests
         self._max_requests_per_update = max_requests_per_update
+        self._wait_on_cooldown = wait_on_cooldown
         self._requests_sent = 0
         self._budget_active = False
         self._token: str | None = None
@@ -133,6 +139,7 @@ class WebifConnection:
 
         self._state_file = self._storage_path / "lwp_state.json"
         self._request_lock = asyncio.Lock()
+        self._update_lock = asyncio.Lock()
         self._request_delay = request_delay
         self._cooldown_delay = cooldown_delay
         self._last_request_time: float | None = None
@@ -376,6 +383,11 @@ class WebifConnection:
         """Return the number of wire HTTP requests sent in the last cycle."""
         return self._requests_sent
 
+    @property
+    def wait_on_cooldown(self) -> bool:
+        """Return whether requests sleep through an active cooldown."""
+        return self._wait_on_cooldown
+
     async def _close_client(self) -> None:
         """Close and clear the underlying HTTP client."""
         client = self._client
@@ -405,6 +417,13 @@ class WebifConnection:
             if now < self._cooldown_until:
                 self._stats["cooldowns"] += 1
                 wait_time = self._cooldown_until - now
+
+                if not self._wait_on_cooldown:
+                    _LOGGER.debug(
+                        "In COOLDOWN period (%.1fs remaining); skipping request",
+                        wait_time,
+                    )
+                    raise CooldownActiveError(wait_time)
 
                 _LOGGER.warning(
                     "In COOLDOWN period. Waiting %.1fs",
@@ -726,11 +745,14 @@ class WebifConnection:
             if h5 is None or not stack_values or "," not in stack_values[0]:
                 continue
 
-            category = NAV_LABEL_TO_CATEGORY.get(
-                h5.text.strip(),
-            )
+            label = h5.text.strip()
+            category = NAV_LABEL_TO_CATEGORY.get(label)
 
             if category is None:
+                _LOGGER.debug(
+                    "Ignoring unmapped WebIF Info menu entry: %r",
+                    label,
+                )
                 continue
 
             codes[category] = stack_values[0].rsplit(",", maxsplit=1)[-1].strip()
@@ -781,23 +803,25 @@ class WebifConnection:
         Reuses persisted stack codes from ``lwp_state.json`` unless ``force``
         is ``True`` or no stack codes have been discovered yet.
         """
-        if not self._initialized:
-            await self._load_state()
+        async with self._update_lock:
+            self._requests_sent = 0
+            self._budget_active = True
+            try:
+                if not self._initialized:
+                    await self._load_state()
+                await self._ensure_discovery(force=force)
+            except CooldownActiveError:
+                raise
+            except Exception:
+                await self._close_client()
+                raise
+            finally:
+                self._budget_active = False
 
-        self._requests_sent = 0
-        self._budget_active = True
-        try:
-            await self._ensure_discovery(force=force)
-        except Exception:
-            await self._close_client()
-            raise
-        finally:
-            self._budget_active = False
-
-        return {
-            normalize_webif_category(raw_category): code
-            for raw_category, code in self._stack_codes.items()
-        }
+            return {
+                normalize_webif_category(raw_category): code
+                for raw_category, code in self._stack_codes.items()
+            }
 
     async def _handle_failed_cycle(
         self,
@@ -915,65 +939,70 @@ class WebifConnection:
             self._validate_categories(categories) if categories is not None else None
         )
 
-        if not self._initialized:
-            await self._load_state()
-
-        self._values.setdefault("Info", {})
         use_stack = self._stack_requests if stack is None else stack
-        self._requests_sent = 0
-        self._budget_active = True
 
-        try:
-            await self._ensure_discovery(force=force_rediscover)
+        async with self._update_lock:
+            self._values.setdefault("Info", {})
+            self._requests_sent = 0
+            self._budget_active = True
 
-            requested = (
-                explicit_requested
-                if explicit_requested is not None
-                else [
-                    normalize_webif_category(raw_category)
-                    for raw_category in self._stack_codes
-                ]
-            )
+            try:
+                if not self._initialized:
+                    await self._load_state()
 
-            info_header = INFO_HEADER.format(
-                token=self._token,
-            )
+                await self._ensure_discovery(force=force_rediscover)
 
-            cycle_results, cycle_integrity_failures = await self._poll_requested(
-                requested,
-                info_header,
-                use_stack=use_stack,
-            )
+                requested = (
+                    explicit_requested
+                    if explicit_requested is not None
+                    else [
+                        normalize_webif_category(raw_category)
+                        for raw_category in self._stack_codes
+                    ]
+                )
 
-            if not cycle_results:
-                await self._handle_failed_cycle(requested, cycle_integrity_failures)
+                info_header = INFO_HEADER.format(
+                    token=self._token,
+                )
 
-            _LOGGER.debug(
-                "WebIF update cycle done (token='%s').",
-                self._token,
-            )
+                cycle_results, cycle_integrity_failures = await self._poll_requested(
+                    requested,
+                    info_header,
+                    use_stack=use_stack,
+                )
 
-            self._postprocess_values()
+                if not cycle_results:
+                    await self._handle_failed_cycle(requested, cycle_integrity_failures)
 
-        except Exception as err:
-            _LOGGER.warning(
-                "WebIF update failed: %s. Resetting connection.",
-                err,
-            )
-            await self._close_client()
-            raise
+                _LOGGER.debug(
+                    "WebIF update cycle done (token='%s').",
+                    self._token,
+                )
 
-        except asyncio.CancelledError:
-            _LOGGER.debug(
-                "WebIF update task cancelled. Cleaning up connection.",
-            )
-            await self._close_client()
-            raise
+                self._postprocess_values()
 
-        finally:
-            self._budget_active = False
+            except CooldownActiveError:
+                raise
 
-        return cycle_results
+            except Exception as err:
+                _LOGGER.warning(
+                    "WebIF update failed: %s. Resetting connection.",
+                    err,
+                )
+                await self._close_client()
+                raise
+
+            except asyncio.CancelledError:
+                _LOGGER.debug(
+                    "WebIF update task cancelled. Cleaning up connection.",
+                )
+                await self._close_client()
+                raise
+
+            finally:
+                self._budget_active = False
+
+            return {cat: dict(vals) for cat, vals in cycle_results.items()}
 
     async def _record_integrity_failure(self) -> None:
         """Record an integrity failure and apply the configured cooldown penalty."""
@@ -1169,7 +1198,7 @@ class WebifConnection:
             self._values["Info"][normalized_category] = section_data
 
         self._postprocess_values()
-        return self._values["Info"]
+        return {cat: dict(vals) for cat, vals in self._values["Info"].items()}
 
     def _validate_categories(
         self,

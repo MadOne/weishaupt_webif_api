@@ -11,6 +11,7 @@ from .api import (
 from .const import EXPECTED_COUNTS, ColoredFormatter, Info
 from .exceptions import (
     ConnectionTimeoutError,
+    CooldownActiveError,
     McuResourceError,
     SessionExpiredError,
     WeishauptWebifError,
@@ -24,6 +25,7 @@ __all__ = [
     "ColoredFormatter",
     "CommunicationStats",
     "ConnectionTimeoutError",
+    "CooldownActiveError",
     "Info",
     "McuResourceError",
     "SessionExpiredError",

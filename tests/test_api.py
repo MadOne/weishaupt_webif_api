@@ -22,6 +22,7 @@ from weishaupt_webif_api import (
     WEBIF_CATEGORY_MAP,
     WEBIF_KEY_MAP,
     ConnectionTimeoutError,
+    CooldownActiveError,
     McuResourceError,
     SessionExpiredError,
     WebifConnection,
@@ -1490,3 +1491,122 @@ async def test_handle_expired_session_rejects_login_query_url(
     """Any URL containing login.html raises SessionExpiredError immediately."""
     with pytest.raises(SessionExpiredError, match="Redirected to login"):
         await api._handle_expired_session("GET", "/login.html?retry=1")  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_update_all_serializes_concurrent_calls_and_returns_copies(
+    tmp_path: Path,
+    load_fixture: Callable[[str], str],
+) -> None:
+    """Concurrent update_all() calls are serialized and return defensive copies."""
+    stat_html = load_fixture("info_statistik.html")
+    in_flight = 0
+    max_in_flight = 0
+
+    async with WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=0.0,
+        storage_path=tmp_path,
+    ) as conn:
+        conn._token = _STACK_ID  # noqa: SLF001
+        conn._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
+
+        original_fetch = conn._fetch_category_data  # noqa: SLF001
+
+        async def tracked_fetch(
+            category: str,
+            info_header: str,
+        ) -> dict[str, str | None] | None:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.01)
+            try:
+                return await original_fetch(category, info_header)
+            finally:
+                in_flight -= 1
+
+        conn._fetch_category_data = tracked_fetch  # type: ignore[method-assign]  # noqa: SLF001
+
+        async with respx.mock:
+            respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(
+                return_value=httpx.Response(200, text=stat_html),
+            )
+            first, second = await asyncio.gather(
+                conn.update_all(["statistics"]),
+                conn.update_all(["statistics"]),
+            )
+
+        assert max_in_flight == 1
+        assert first is not second
+        first["statistics"]["electrical_energy_day"] = "mutated"
+        assert conn.get_value("statistics", "electrical_energy_day") == "0.423"
+
+        mock_copy = await conn.update_all_mock(["statistics"])
+        mock_copy["statistics"]["electrical_energy_day"] = "mutated"
+        assert conn.get_value("statistics", "electrical_energy_day") != "mutated"
+
+
+@pytest.mark.asyncio
+async def test_wait_on_cooldown_false_raises_cooldown_active_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wait_on_cooldown=False raises CooldownActiveError without sleeping."""
+    sleep_mock = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep_mock)
+
+    async with WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=20.0,
+        storage_path=tmp_path,
+        wait_on_cooldown=False,
+    ) as conn:
+        assert conn.wait_on_cooldown is False
+        conn._cooldown_until = time.monotonic() + 12.0  # noqa: SLF001
+
+        with pytest.raises(CooldownActiveError) as disc_err:
+            await conn.discover(force=True)
+        assert disc_err.value.retry_after > 0.0
+
+        conn._token = _STACK_ID  # noqa: SLF001
+        conn._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
+
+        with pytest.raises(CooldownActiveError) as upd_err:
+            await conn.update_all(["statistics"])
+        assert upd_err.value.retry_after > 0.0
+        assert isinstance(upd_err.value, WeishauptWebifError)
+        sleep_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_discover_stack_codes_logs_unmapped_menu_entry_at_debug(
+    api: WebifConnection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unmapped Info menu labels are logged at DEBUG level during discovery."""
+    api._token = _STACK_ID  # noqa: SLF001
+    html = (
+        "<html>"
+        '<a href="/settings_export.html?stack=abc,99"><h5>ServiceMenu</h5></a>'
+        f'<a href="/settings_export.html?stack={_INFO_HEADER},{_STAT_CODE}">'
+        "<h5>Statistik</h5></a>"
+        "</html>"
+    )
+    async with respx.mock:
+        respx.get(
+            "http://10.10.1.225/settings_export.html",
+            params={"stack": _INFO_HEADER},
+        ).mock(return_value=httpx.Response(200, text=html))
+
+        with caplog.at_level(logging.DEBUG, logger="weishaupt_webif_api.api"):
+            codes = await api._discover_stack_codes()  # noqa: SLF001
+
+    assert codes == {"Statistik": _STAT_CODE}
+    assert "Ignoring unmapped WebIF Info menu entry: 'ServiceMenu'" in caplog.text
