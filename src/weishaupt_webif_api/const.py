@@ -27,10 +27,17 @@ class ColoredFormatter(logging.Formatter):
         logging.CRITICAL: bold_red + format_str + reset,
     }
 
+    def __init__(self) -> None:
+        """Initialize pre-built logging formatters for each log level."""
+        super().__init__(self.format_str)
+        self._formatters: dict[int, logging.Formatter] = {
+            level: logging.Formatter(fmt) for level, fmt in self.FORMATS.items()
+        }
+        self._default_formatter = logging.Formatter(self.format_str)
+
     def format(self, record: logging.LogRecord) -> str:
         """Format the log record with ANSI color codes."""
-        log_fmt = self.FORMATS.get(record.levelno)
-        formatter = logging.Formatter(log_fmt)
+        formatter = self._formatters.get(record.levelno, self._default_formatter)
         return formatter.format(record)
 
 

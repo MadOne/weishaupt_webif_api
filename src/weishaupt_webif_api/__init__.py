@@ -1,5 +1,7 @@
 """Asynchronous API for Weishaupt WebIF (Heat Pumps)."""
 
+import logging
+
 from ._version import __version__
 from .api import (
     CommunicationStats,
@@ -36,3 +38,5 @@ __all__ = [
     "normalize_webif_category",
     "normalize_webif_key",
 ]
+
+logging.getLogger(__name__).addHandler(logging.NullHandler())

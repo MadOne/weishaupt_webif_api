@@ -21,6 +21,7 @@ import weishaupt_webif_api._version as version_mod
 from weishaupt_webif_api import (
     WEBIF_CATEGORY_MAP,
     WEBIF_KEY_MAP,
+    ColoredFormatter,
     ConnectionTimeoutError,
     CooldownActiveError,
     McuResourceError,
@@ -1610,3 +1611,23 @@ async def test_discover_stack_codes_logs_unmapped_menu_entry_at_debug(
 
     assert codes == {"Statistik": _STAT_CODE}
     assert "Ignoring unmapped WebIF Info menu entry: 'ServiceMenu'" in caplog.text
+
+
+def test_package_null_handler_colored_formatter_and_mock_data_copies(
+    api: WebifConnection,
+) -> None:
+    """Verify package NullHandler, pre-built ColoredFormatter, and copied mock dicts."""
+    pkg_logger = logging.getLogger("weishaupt_webif_api")
+    assert any(isinstance(h, logging.NullHandler) for h in pkg_logger.handlers)
+
+    formatter = ColoredFormatter()
+    info_record = logging.LogRecord(
+        "test", logging.INFO, __file__, 1, "hello", (), None
+    )
+    custom_record = logging.LogRecord("test", 15, __file__, 1, "custom", (), None)
+    assert ColoredFormatter.blue in formatter.format(info_record)
+    assert "custom" in formatter.format(custom_record)
+
+    mock_data = api._get_mock_data()  # noqa: SLF001
+    assert mock_data["Heizkreis"] == mock_data["Heizkreis5"]
+    assert mock_data["Heizkreis"] is not mock_data["Heizkreis5"]

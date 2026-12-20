@@ -1217,54 +1217,25 @@ class WebifConnection:
 
     def _get_mock_data(self) -> dict[str, dict[str, str]]:
         """Return the real-world raw WebIF data sample."""
+        heating_circuit_sample = {
+            "Außentemperatur": "24.5",
+            "AT Mittelwert": "25.0",
+            "AT Langzeitwert": "25.5",
+            "Raumsolltemperatur": "16.0",
+            "Vorlaufsolltemperatur": "--",
+            "Vorlauftemperatur": "62.0",
+        }
         return {
-            "Heizkreis": {
-                "Außentemperatur": "24.5",
-                "AT Mittelwert": "25.0",
-                "AT Langzeitwert": "25.5",
-                "Raumsolltemperatur": "16.0",
-                "Vorlaufsolltemperatur": "--",
-                "Vorlauftemperatur": "62.0",
-            },
-            "Heizkreis1": {
-                "Außentemperatur": "24.5",
-                "AT Mittelwert": "25.0",
-                "AT Langzeitwert": "25.5",
-                "Raumsolltemperatur": "16.0",
-                "Vorlaufsolltemperatur": "--",
-                "Vorlauftemperatur": "62.0",
-            },
-            "Heizkreis2": {
-                "Außentemperatur": "24.5",
-                "AT Mittelwert": "25.0",
-                "AT Langzeitwert": "25.5",
-                "Raumsolltemperatur": "16.0",
-                "Vorlaufsolltemperatur": "--",
-                "Vorlauftemperatur": "62.0",
-            },
-            "Heizkreis3": {
-                "Außentemperatur": "24.5",
-                "AT Mittelwert": "25.0",
-                "AT Langzeitwert": "25.5",
-                "Raumsolltemperatur": "16.0",
-                "Vorlaufsolltemperatur": "--",
-                "Vorlauftemperatur": "62.0",
-            },
-            "Heizkreis4": {
-                "Außentemperatur": "24.5",
-                "AT Mittelwert": "25.0",
-                "AT Langzeitwert": "25.5",
-                "Raumsolltemperatur": "16.0",
-                "Vorlaufsolltemperatur": "--",
-                "Vorlauftemperatur": "62.0",
-            },
-            "Heizkreis5": {
-                "Außentemperatur": "24.5",
-                "AT Mittelwert": "25.0",
-                "AT Langzeitwert": "25.5",
-                "Raumsolltemperatur": "16.0",
-                "Vorlaufsolltemperatur": "--",
-                "Vorlauftemperatur": "62.0",
+            **{
+                name: dict(heating_circuit_sample)
+                for name in (
+                    "Heizkreis",
+                    "Heizkreis1",
+                    "Heizkreis2",
+                    "Heizkreis3",
+                    "Heizkreis4",
+                    "Heizkreis5",
+                )
             },
             "Waermepumpe": {
                 "Betrieb": "PV Optimierung",
