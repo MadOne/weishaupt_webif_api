@@ -7,7 +7,7 @@ import time
 import types
 from http.cookiejar import LWPCookieJar
 from pathlib import Path
-from typing import Any, Self, cast
+from typing import Any, NoReturn, Self, cast
 
 import httpx
 from bs4 import BeautifulSoup
@@ -26,6 +26,7 @@ from .translation import WEBIF_CATEGORY_MAP, WEBIF_KEY_MAP
 _LOGGER = logging.getLogger(__name__)
 
 MAX_STATS_REQS = 100
+MAX_CONSECUTIVE_INTEGRITY_FAILURES = 3
 HTTP_OK = 200
 
 
@@ -60,8 +61,9 @@ class WebifConnection:
         self._ip = ip
         self._username = user
         self._password = password
-        self._token = None
+        self._token: str | None = None
         self._stack_codes: dict[str, str] = {}
+        self._consecutive_integrity_failures = 0
         _LOGGER.debug("WebIF connection initialized with token")
         self._storage_path = Path(storage_path) if storage_path else Path.cwd()
 
@@ -580,6 +582,49 @@ class WebifConnection:
 
         return codes
 
+    async def _ensure_discovery(self) -> None:
+        """Ensure device token and category stack codes have been discovered."""
+        if not self._token:
+            detected_token = await self._autodetect_token()
+            if not detected_token:
+                msg = "Could not autodetect WebIF token from /settings_export.html"
+                raise McuResourceError(msg)
+            self._token = detected_token
+            await self._save_state()
+
+        if not self._stack_codes:
+            self._stack_codes = await self._discover_stack_codes()
+            if not self._stack_codes:
+                self._token = None
+                await self._save_state()
+                msg = "Could not discover WebIF stack codes from Info menu"
+                raise McuResourceError(msg)
+            await self._save_state()
+
+    async def _handle_failed_cycle(
+        self,
+        requested: list[str],
+        cycle_integrity_failures: int,
+    ) -> NoReturn:
+        """Invalidate discovery state on repeated integrity failures and raise."""
+        if requested and (
+            (len(requested) > 1 and cycle_integrity_failures == len(requested))
+            or self._consecutive_integrity_failures
+            >= MAX_CONSECUTIVE_INTEGRITY_FAILURES
+        ):
+            _LOGGER.warning(
+                "Invalidating WebIF token and stack codes after repeated "
+                "integrity failures (%d consecutive)",
+                self._consecutive_integrity_failures,
+            )
+            self._stack_codes = {}
+            self._token = None
+            self._consecutive_integrity_failures = 0
+            await self._save_state()
+
+        msg = f"All requested WebIF categories failed: {requested}"
+        raise McuResourceError(msg)
+
     async def update_all(
         self,
         categories: list[str] | None = None,
@@ -587,46 +632,63 @@ class WebifConnection:
         """Fetch and update data categories from the heat pump.
 
         Categories use the normalized API names, for example
-        ``heat_pump`` or ``statistics``.
+        ``heat_pump`` or ``statistics``. When ``categories`` is ``None``,
+        only the categories discovered on this device are polled.
+
+        Returns a dict containing only the categories that succeeded during
+        the current cycle. Any requested category that fails in this cycle is
+        removed from the cached values so stale readings are not served via
+        ``get_value()``. Raises ``McuResourceError`` if token autodetection
+        fails, no stack codes can be discovered, or every requested category
+        fails in the cycle.
         """
+        explicit_requested = (
+            self._validate_categories(categories) if categories is not None else None
+        )
+
         if not self._initialized:
             await self._load_state()
 
-        if not self._token:
-            detected_token = await self._autodetect_token()
-
-            if detected_token:
-                self._token = detected_token
-                await self._save_state()
-
-        requested = self._validate_categories(categories)
-
-        info_header = INFO_HEADER.format(
-            token=self._token,
-        )
-
         self._values.setdefault("Info", {})
+        cycle_results: dict[str, dict[str, str]] = {}
 
         try:
-            if not self._stack_codes:
-                self._stack_codes = await self._discover_stack_codes()
+            await self._ensure_discovery()
 
-                if self._stack_codes:
-                    await self._save_state()
+            requested = (
+                explicit_requested
+                if explicit_requested is not None
+                else [
+                    normalize_webif_category(raw_category)
+                    for raw_category in self._stack_codes
+                ]
+            )
+
+            info_header = INFO_HEADER.format(
+                token=self._token,
+            )
+
+            cycle_integrity_failures = 0
 
             for category in requested:
+                prev_integrity = self._consecutive_integrity_failures
                 section_data = await self._fetch_category_data(
                     category,
                     info_header,
                 )
 
                 if section_data:
-                    normalized_category = normalize_webif_category(
-                        category,
-                    )
-
-                    self._values["Info"][normalized_category] = section_data
+                    self._consecutive_integrity_failures = 0
+                    self._values["Info"][category] = section_data
+                    cycle_results[category] = section_data
                     self._stats["successes"] += 1
+                else:
+                    self._values["Info"].pop(category, None)
+                    if self._consecutive_integrity_failures > prev_integrity:
+                        cycle_integrity_failures += 1
+
+            if not cycle_results:
+                await self._handle_failed_cycle(requested, cycle_integrity_failures)
 
             _LOGGER.debug(
                 "WebIF update cycle done (token='%s').",
@@ -650,7 +712,7 @@ class WebifConnection:
             await self.close()
             raise
 
-        return self._values["Info"]
+        return cycle_results
 
     async def _fetch_category_data(
         self,
@@ -661,6 +723,12 @@ class WebifConnection:
         raw_category = denormalize_webif_category(category)
 
         code = self._stack_codes.get(raw_category)
+        if code is None:
+            _LOGGER.warning(
+                "No discovered stack code for '%s'; skipping request",
+                category,
+            )
+            return None
 
         url = f"/settings_export.html?stack={info_header},{code}"
 
@@ -689,6 +757,7 @@ class WebifConnection:
 
         if len(cols) < 3:
             self._stats["integrity_failures"] += 1
+            self._consecutive_integrity_failures += 1
 
             _LOGGER.warning(
                 "Incomplete WebIF page for '%s': got %d column(s), "
@@ -705,6 +774,7 @@ class WebifConnection:
 
         if found == 0:
             self._stats["integrity_failures"] += 1
+            self._consecutive_integrity_failures += 1
 
             _LOGGER.warning(
                 "No values parsed for '%s' (token '%s'); skipping",

@@ -25,6 +25,13 @@ def load_fixture() -> Callable[[str], str]:
 @pytest.fixture
 async def api(tmp_path: Path) -> AsyncGenerator[WebifConnection, None]:
     """Fixture for an active WebifConnection during testing."""
-    conn = WebifConnection("10.10.1.225", "user", "pass", storage_path=tmp_path)
+    conn = WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=0.0,
+        storage_path=tmp_path,
+    )
     yield conn
     await conn.close()

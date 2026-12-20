@@ -42,10 +42,11 @@ UNITS = ["m3/h", " KWh", " KW", " °C", " BAR", " rpm", " %", " K", " h"]
 INFO_HEADER = "0C00000100000000008000{token}010002000301"
 #              0C00000100000000008000 F9AF  010002000301
 
+# Reference/fallback category mapping used for category validation and mock
+# data; real per-device second-level stack codes are discovered at runtime.
 Info = {
     "Heizkreis": "0C000C1900000000000000{token}020003000401",
     "Heizkreis1": "0C000C1900000000000000{token}020003000401",
-    # URLS ARE WRING! THIS IS JUST FOR MAKING MOCKUP DATA AVAILABLE
     "Heizkreis2": "0C000C1900000000000000{token}020003000401",
     "Heizkreis3": "0C000C1900000000000000{token}020003000401",
     "Heizkreis4": "0C000C1900000000000000{token}020003000401",
@@ -61,6 +62,10 @@ Info = {
 NAV_LABEL_TO_CATEGORY = {
     "Heizkreis": "Heizkreis",
     "Heizkreis 1": "Heizkreis1",
+    "Heizkreis 2": "Heizkreis2",
+    "Heizkreis 3": "Heizkreis3",
+    "Heizkreis 4": "Heizkreis4",
+    "Heizkreis 5": "Heizkreis5",
     "Wärmepumpe": "Waermepumpe",
     "2. WEZ": "2WEZ",
     "Statistik": "Statistik",
@@ -68,7 +73,11 @@ NAV_LABEL_TO_CATEGORY = {
 
 EXPECTED_COUNTS = {
     "Heizkreis": 6,
-    "Heizukreis1": 6,
+    "Heizkreis1": 6,
+    "Heizkreis2": 6,
+    "Heizkreis3": 6,
+    "Heizkreis4": 6,
+    "Heizkreis5": 6,
     "Waermepumpe": 41,
     "2WEZ": 7,
     "Statistik": 12,
