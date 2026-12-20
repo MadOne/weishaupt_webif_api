@@ -28,7 +28,7 @@ def load_fixture() -> Callable[[str], str]:
 
 @pytest.fixture
 async def api(tmp_path: Path) -> AsyncGenerator[WebifConnection]:
-    """Fixture for an active WebifConnection during testing."""
+    """Fixture for a default (legacy 0.1.4-compatible) WebifConnection."""
     conn = WebifConnection(
         "10.10.1.225",
         "user",
@@ -36,6 +36,22 @@ async def api(tmp_path: Path) -> AsyncGenerator[WebifConnection]:
         request_delay=0.0,
         cooldown_delay=0.0,
         storage_path=tmp_path,
+    )
+    yield conn
+    await conn.close()
+
+
+@pytest.fixture
+async def normalized_api(tmp_path: Path) -> AsyncGenerator[WebifConnection]:
+    """Fixture for a normalized-mode WebifConnection during testing."""
+    conn = WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=0.0,
+        storage_path=tmp_path,
+        normalized=True,
     )
     yield conn
     await conn.close()

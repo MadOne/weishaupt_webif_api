@@ -45,6 +45,7 @@ async def _main(args: argparse.Namespace) -> None:
             request_delay=args.request_delay,
             cooldown_delay=args.cooldown_delay,
             storage_path=storage_path,
+            normalized=args.normalized,
             stack_requests=args.stack_requests,
         ) as con:
             try:
@@ -182,6 +183,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--rediscover",
         action="store_true",
         help="Force fresh token and stack-code discovery on startup",
+    )
+    parser.add_argument(
+        "--normalized",
+        action="store_true",
+        help=(
+            "Return normalized English category and parameter names instead of "
+            "legacy German WebIF names"
+        ),
     )
     parser.add_argument(
         "--stack-requests",

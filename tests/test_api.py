@@ -90,7 +90,7 @@ async def test_public_exports_and_version_sync(api: WebifConnection) -> None:
 
 @pytest.mark.asyncio
 async def test_update_selective_success(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
     load_fixture: Callable[[str], str],
 ) -> None:
     """Test autodetect, discovery, and selective polling of a normalized category."""
@@ -110,18 +110,20 @@ async def test_update_selective_success(
             return_value=httpx.Response(200, text=_OVERVIEW_HTML),
         )
 
-        data = await api.update_all(["statistics"])
+        data = await normalized_api.update_all(["statistics"])
 
         assert route.called
         assert set(data) == {"statistics"}
         assert len(data["statistics"]) == 12  # noqa: PLR2004
-        assert api.get_value("statistics", "electrical_energy_day") == "0.423"
+        assert normalized_api.get_value("statistics", "electrical_energy_day") == (
+            "0.423"
+        )
         assert "heat_pump" not in data
 
 
 @pytest.mark.asyncio
 async def test_update_all_none_polls_only_discovered_categories(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
     load_fixture: Callable[[str], str],
 ) -> None:
     """When categories is None, poll only discovered categories and never ',None'."""
@@ -153,7 +155,7 @@ async def test_update_all_none_polls_only_discovered_categories(
             return_value=httpx.Response(200, text=_OVERVIEW_HTML),
         )
 
-        data = await api.update_all()
+        data = await normalized_api.update_all()
 
         assert hk1_route.call_count == 1
         assert wp_route.call_count == 1
@@ -170,7 +172,7 @@ async def test_update_all_none_polls_only_discovered_categories(
 
 @pytest.mark.asyncio
 async def test_update_all_fails_when_token_autodetect_fails(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
 ) -> None:
     """Raise McuResourceError when token autodetection finds no token."""
     async with respx.mock:
@@ -179,15 +181,15 @@ async def test_update_all_fails_when_token_autodetect_fails(
         )
 
         with pytest.raises(McuResourceError, match="autodetect"):
-            await api.update_all(["statistics"])
+            await normalized_api.update_all(["statistics"])
 
         assert overview_route.call_count == 1
-        assert api._token is None  # noqa: SLF001
+        assert normalized_api._token is None  # noqa: SLF001
 
 
 @pytest.mark.asyncio
 async def test_update_all_clears_token_when_stack_discovery_empty(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
     tmp_path: Path,
 ) -> None:
     """Clear token, persist state, and raise McuResourceError if discovery is empty."""
@@ -203,10 +205,10 @@ async def test_update_all_clears_token_when_stack_discovery_empty(
         )
 
         with pytest.raises(McuResourceError, match="stack codes"):
-            await api.update_all(["statistics"])
+            await normalized_api.update_all(["statistics"])
 
-    assert api._token is None  # noqa: SLF001
-    assert api._stack_codes == {}  # noqa: SLF001
+    assert normalized_api._token is None  # noqa: SLF001
+    assert normalized_api._stack_codes == {}  # noqa: SLF001
     saved = json.loads((tmp_path / "lwp_state.json").read_text(encoding="utf-8"))
     assert saved["token"] is None
     assert saved["stack_codes"] == {}
@@ -214,15 +216,15 @@ async def test_update_all_clears_token_when_stack_discovery_empty(
 
 @pytest.mark.asyncio
 async def test_fetch_category_data_skips_http_when_code_missing(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
 ) -> None:
     """Return None without issuing an HTTP request when stack code is missing."""
-    api._initialized = True  # noqa: SLF001
-    api._token = _STACK_ID  # noqa: SLF001
-    api._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
+    normalized_api._initialized = True  # noqa: SLF001
+    normalized_api._token = _STACK_ID  # noqa: SLF001
+    normalized_api._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
 
     async with respx.mock(assert_all_called=False) as router:
-        result = await api._fetch_category_data("heat_pump", _INFO_HEADER)  # noqa: SLF001
+        result = await normalized_api._fetch_category_data("heat_pump", _INFO_HEADER)  # noqa: SLF001
 
         assert result is None
         assert len(router.calls) == 0
@@ -230,7 +232,7 @@ async def test_fetch_category_data_skips_http_when_code_missing(
 
 @pytest.mark.asyncio
 async def test_partial_and_total_failure_do_not_mask_with_stale_data(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
     load_fixture: Callable[[str], str],
 ) -> None:
     """Drop stale failed keys on partial failure and raise on total failure."""
@@ -238,9 +240,9 @@ async def test_partial_and_total_failure_do_not_mask_with_stale_data(
     stat_html = load_fixture("info_statistik.html")
     incomplete_html = '<html><div class="col-3"></div></html>'
 
-    api._initialized = True  # noqa: SLF001
-    api._token = _STACK_ID  # noqa: SLF001
-    api._stack_codes = {  # noqa: SLF001
+    normalized_api._initialized = True  # noqa: SLF001
+    normalized_api._token = _STACK_ID  # noqa: SLF001
+    normalized_api._stack_codes = {  # noqa: SLF001
         "Waermepumpe": _WP_CODE,
         "Statistik": _STAT_CODE,
     }
@@ -261,34 +263,36 @@ async def test_partial_and_total_failure_do_not_mask_with_stale_data(
             ],
         )
 
-        first = await api.update_all(["heat_pump", "statistics"])
+        first = await normalized_api.update_all(["heat_pump", "statistics"])
         assert set(first) == {"heat_pump", "statistics"}
-        assert api.get_value("heat_pump", "flow_temperature") is not None
+        assert normalized_api.get_value("heat_pump", "flow_temperature") is not None
 
-        second = await api.update_all(["heat_pump", "statistics"])
+        second = await normalized_api.update_all(["heat_pump", "statistics"])
         assert set(second) == {"statistics"}
-        assert api.get_value("heat_pump", "flow_temperature") is None
-        assert api.get_value("statistics", "electrical_energy_day") is not None
+        assert normalized_api.get_value("heat_pump", "flow_temperature") is None
+        assert (
+            normalized_api.get_value("statistics", "electrical_energy_day") is not None
+        )
 
         with pytest.raises(McuResourceError, match="All requested WebIF categories"):
-            await api.update_all(["heat_pump", "statistics"])
+            await normalized_api.update_all(["heat_pump", "statistics"])
 
         assert wp_route.call_count == 3  # noqa: PLR2004
-        assert api._token is None  # noqa: SLF001
-        assert api._stack_codes == {}  # noqa: SLF001
+        assert normalized_api._token is None  # noqa: SLF001
+        assert normalized_api._stack_codes == {}  # noqa: SLF001
 
 
 @pytest.mark.asyncio
 async def test_consecutive_single_category_integrity_failures_invalidate_discovery(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
     tmp_path: Path,
 ) -> None:
     """Repeated single-category integrity failures invalidate token and stack codes."""
     empty_values_html = "<html>" + '<div class="col-3"></div>' * 3 + "</html>"
 
-    api._initialized = True  # noqa: SLF001
-    api._token = _STACK_ID  # noqa: SLF001
-    api._stack_codes = {  # noqa: SLF001
+    normalized_api._initialized = True  # noqa: SLF001
+    normalized_api._token = _STACK_ID  # noqa: SLF001
+    normalized_api._stack_codes = {  # noqa: SLF001
         "Statistik": _STAT_CODE,
     }
 
@@ -299,15 +303,15 @@ async def test_consecutive_single_category_integrity_failures_invalidate_discove
 
         for attempt in range(1, MAX_CONSECUTIVE_INTEGRITY_FAILURES):
             with pytest.raises(McuResourceError):
-                await api.update_all(["statistics"])
-            assert api._token == _STACK_ID  # noqa: SLF001
-            assert api._consecutive_integrity_failures == attempt  # noqa: SLF001
+                await normalized_api.update_all(["statistics"])
+            assert normalized_api._token == _STACK_ID  # noqa: SLF001
+            assert normalized_api._consecutive_integrity_failures == attempt  # noqa: SLF001
 
         with pytest.raises(McuResourceError):
-            await api.update_all(["statistics"])
+            await normalized_api.update_all(["statistics"])
 
-    assert api._token is None  # noqa: SLF001
-    assert api._stack_codes == {}  # noqa: SLF001
+    assert normalized_api._token is None  # noqa: SLF001
+    assert normalized_api._stack_codes == {}  # noqa: SLF001
     saved = json.loads((tmp_path / "lwp_state.json").read_text(encoding="utf-8"))
     assert saved["token"] is None
     assert saved["stack_codes"] == {}
@@ -347,14 +351,14 @@ async def test_persistence_logic(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_login_redirection_recovers_on_retry(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
     load_fixture: Callable[[str], str],
 ) -> None:
     """Successful re-authentication followed by valid HTML returns parsed data."""
     stat_html = load_fixture("info_statistik.html")
-    api._initialized = True  # noqa: SLF001
-    api._token = _STACK_ID  # noqa: SLF001
-    api._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
+    normalized_api._initialized = True  # noqa: SLF001
+    normalized_api._token = _STACK_ID  # noqa: SLF001
+    normalized_api._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
 
     async with respx.mock:
         respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(
@@ -373,7 +377,7 @@ async def test_login_redirection_recovers_on_retry(
             return_value=httpx.Response(200),
         )
 
-        data = await api.update_all(["statistics"])
+        data = await normalized_api.update_all(["statistics"])
 
         assert login_post.called
         assert "statistics" in data
@@ -382,7 +386,7 @@ async def test_login_redirection_recovers_on_retry(
 
 @pytest.mark.asyncio
 async def test_login_redirection_repeated_raises_session_expired(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
 ) -> None:
     """Raise SessionExpiredError when retry after login is still unauthenticated."""
     async with respx.mock:
@@ -400,7 +404,7 @@ async def test_login_redirection_repeated_raises_session_expired(
         )
 
         with pytest.raises(SessionExpiredError, match="after retry"):
-            await api.update_all(["heating_circuit1"])
+            await normalized_api.update_all(["heating_circuit1"])
 
         assert login_post.called
         login_headers = login_post.calls[0].request.headers
@@ -455,6 +459,7 @@ async def test_request_timeouts_activate_cooldown_and_increment_stats(
         request_delay=0.0,
         cooldown_delay=30.0,
         storage_path=tmp_path,
+        normalized=True,
     ) as conn:
         conn._token = _STACK_ID  # noqa: SLF001
         conn._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
@@ -481,6 +486,7 @@ async def test_retry_after_login_maps_timeout_to_domain_error(
         request_delay=0.0,
         cooldown_delay=30.0,
         storage_path=tmp_path,
+        normalized=True,
     ) as conn:
         async with respx.mock:
             respx.get("http://10.10.1.225/settings_export.html").mock(
@@ -618,16 +624,16 @@ async def test_save_state_atomic_and_close_resets_stats(
 
 @pytest.mark.asyncio
 async def test_stats_increment(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
     load_fixture: Callable[[str], str],
 ) -> None:
     """Verify stats increment accurately across success and integrity failure."""
     stat_html = load_fixture("info_statistik.html")
     empty_html = "<html>" + '<div class="col-3"></div>' * 6 + "</html>"
 
-    api._initialized = True  # noqa: SLF001
-    api._token = _STACK_ID  # noqa: SLF001
-    api._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
+    normalized_api._initialized = True  # noqa: SLF001
+    normalized_api._token = _STACK_ID  # noqa: SLF001
+    normalized_api._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
 
     async with respx.mock:
         respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(
@@ -637,17 +643,17 @@ async def test_stats_increment(
             ],
         )
 
-        await api.update_all(["statistics"])
-        assert api.stats["requests"] == 1
-        assert api.stats["successes"] == 1
-        assert api.stats["integrity_failures"] == 0
+        await normalized_api.update_all(["statistics"])
+        assert normalized_api.stats["requests"] == 1
+        assert normalized_api.stats["successes"] == 1
+        assert normalized_api.stats["integrity_failures"] == 0
 
         with pytest.raises(McuResourceError):
-            await api.update_all(["statistics"])
+            await normalized_api.update_all(["statistics"])
 
-        assert api.stats["requests"] == 2  # noqa: PLR2004
-        assert api.stats["successes"] == 1
-        assert api.stats["integrity_failures"] == 1
+        assert normalized_api.stats["requests"] == 2  # noqa: PLR2004
+        assert normalized_api.stats["successes"] == 1
+        assert normalized_api.stats["integrity_failures"] == 1
 
 
 @pytest.mark.asyncio
@@ -675,20 +681,22 @@ async def test_autodetect_token_splits_delimiters_and_validates_hex(
 
 @pytest.mark.asyncio
 async def test_update_all_mock_get_value_and_postprocess(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
 ) -> None:
     """Mock updates normalize values, support get_value(), and run postprocessing."""
-    data = await api.update_all_mock(
+    data = await normalized_api.update_all_mock(
         ["heating_circuit1", "heat_pump", "electric_heater"]
     )
 
     assert data["heating_circuit1"]["flow_target_temperature"] is None
-    assert api.get_value("heating_circuit1", "flow_target_temperature") is None
-    assert api.get_value("heating_circuit1", "flow_temperature") == "62.0"
-    assert api.get_value("heat_pump", "fault_message") is None
-    assert api.get_value("heat_pump", "flow_temperature") == "63.0"
-    assert api.get_value("electric_heater", "status") == "0"
-    assert api.get_value("missing_category", "key") is None
+    assert normalized_api.get_value("heating_circuit1", "flow_target_temperature") is (
+        None
+    )
+    assert normalized_api.get_value("heating_circuit1", "flow_temperature") == "62.0"
+    assert normalized_api.get_value("heat_pump", "fault_message") is None
+    assert normalized_api.get_value("heat_pump", "flow_temperature") == "63.0"
+    assert normalized_api.get_value("electric_heater", "status") == "0"
+    assert normalized_api.get_value("missing_category", "key") is None
 
 
 def test_version_fallback_when_package_not_found(
@@ -858,15 +866,15 @@ async def test_autodetect_non_200_and_discovery_filter_branches(
 
 @pytest.mark.asyncio
 async def test_update_all_cancelled_http_500_count_mismatch_and_invalid_category(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
 ) -> None:
     """Cover CancelledError cleanup, HTTP 500 skip, count mismatch, and ValueError."""
     with pytest.raises(ValueError, match="Invalid category"):
-        await api.update_all(["invalid_category"])
+        await normalized_api.update_all(["invalid_category"])
 
-    api._initialized = True  # noqa: SLF001
-    api._token = _STACK_ID  # noqa: SLF001
-    api._stack_codes = {  # noqa: SLF001
+    normalized_api._initialized = True  # noqa: SLF001
+    normalized_api._token = _STACK_ID  # noqa: SLF001
+    normalized_api._stack_codes = {  # noqa: SLF001
         "Heizkreis1": _HK1_CODE,
         "Statistik": _STAT_CODE,
     }
@@ -886,7 +894,7 @@ async def test_update_all_cancelled_http_500_count_mismatch_and_invalid_category
         respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(
             return_value=httpx.Response(500, text="server error"),
         )
-        result = await api.update_all(["heating_circuit1", "statistics"])
+        result = await normalized_api.update_all(["heating_circuit1", "statistics"])
         assert result == {"heating_circuit1": {"outside_temperature": "11.5"}}
 
     def raise_cancelled(_request: httpx.Request) -> httpx.Response:
@@ -897,8 +905,8 @@ async def test_update_all_cancelled_http_500_count_mismatch_and_invalid_category
             side_effect=raise_cancelled,
         )
         with pytest.raises(asyncio.CancelledError):
-            await api.update_all(["statistics"])
-        assert api._client is None  # noqa: SLF001
+            await normalized_api.update_all(["statistics"])
+        assert normalized_api._client is None  # noqa: SLF001
 
 
 @pytest.mark.asyncio
@@ -936,6 +944,7 @@ async def test_discover_persists_across_restarts_and_supports_force(
             "pass",
             request_delay=0.0,
             storage_path=tmp_path,
+            normalized=True,
         ) as first_conn:
             codes = await first_conn.discover()
             assert codes["statistics"] == _STAT_CODE
@@ -953,6 +962,7 @@ async def test_discover_persists_across_restarts_and_supports_force(
             "pass",
             request_delay=0.0,
             storage_path=tmp_path,
+            normalized=True,
         ) as second_conn:
             cached = await second_conn.discover()
             assert cached["statistics"] == _STAT_CODE
@@ -981,6 +991,7 @@ async def test_discover_persists_across_restarts_and_supports_force(
             "pass",
             request_delay=0.0,
             storage_path=tmp_path,
+            normalized=True,
         ) as third_conn:
             refreshed = await third_conn.update_all(
                 ["statistics"],
@@ -1026,6 +1037,7 @@ async def test_incomplete_fetch_triggers_cooldown_penalty(
         request_delay=0.0,
         cooldown_delay=20.0,
         storage_path=tmp_path,
+        normalized=True,
     ) as conn:
         assert conn.request_delay == 0.0
         assert conn.cooldown_delay == 20.0  # noqa: PLR2004
@@ -1064,6 +1076,7 @@ async def test_count_mismatch_does_not_trigger_cooldown(tmp_path: Path) -> None:
         request_delay=0.0,
         cooldown_delay=20.0,
         storage_path=tmp_path,
+        normalized=True,
     ) as conn:
         conn._token = _STACK_ID  # noqa: SLF001
         conn._stack_codes = {"Heizkreis1": _HK1_CODE}  # noqa: SLF001
@@ -1105,6 +1118,7 @@ async def test_stacked_requests_batch_small_categories_and_isolate_heat_pump(
         request_delay=0.0,
         cooldown_delay=0.0,
         storage_path=tmp_path,
+        normalized=True,
         stack_requests=True,
     ) as conn:
         assert conn.stack_requests is True
@@ -1167,6 +1181,7 @@ async def test_stacked_request_edge_cases(
         request_delay=0.0,
         cooldown_delay=15.0,
         storage_path=tmp_path,
+        normalized=True,
     ) as conn:
         conn._token = _STACK_ID  # noqa: SLF001
         conn._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
@@ -1257,6 +1272,7 @@ async def test_request_budget_stops_redirect_loop_and_resets_per_poll(
         request_delay=0.0,
         cooldown_delay=0.0,
         storage_path=tmp_path,
+        normalized=True,
     )
     assert conn.max_requests_per_update == 7  # noqa: PLR2004
     conn._initialized = True  # noqa: SLF001
@@ -1305,6 +1321,7 @@ async def test_login_replay_counts_against_request_budget(tmp_path: Path) -> Non
         request_delay=0.0,
         cooldown_delay=0.0,
         storage_path=tmp_path,
+        normalized=True,
     )
     conn._initialized = True  # noqa: SLF001
     conn._token = _STACK_ID  # noqa: SLF001
@@ -1511,6 +1528,7 @@ async def test_update_all_serializes_concurrent_calls_and_returns_copies(
         request_delay=0.0,
         cooldown_delay=0.0,
         storage_path=tmp_path,
+        normalized=True,
     ) as conn:
         conn._token = _STACK_ID  # noqa: SLF001
         conn._stack_codes = {"Statistik": _STAT_CODE}  # noqa: SLF001
@@ -1567,6 +1585,7 @@ async def test_wait_on_cooldown_false_raises_cooldown_active_error(
         request_delay=0.0,
         cooldown_delay=20.0,
         storage_path=tmp_path,
+        normalized=True,
         wait_on_cooldown=False,
     ) as conn:
         assert conn.wait_on_cooldown is False
@@ -1631,3 +1650,101 @@ def test_package_null_handler_colored_formatter_and_mock_data_copies(
     mock_data = api._get_mock_data()  # noqa: SLF001
     assert mock_data["Heizkreis"] == mock_data["Heizkreis5"]
     assert mock_data["Heizkreis"] is not mock_data["Heizkreis5"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_mode_discovery_fallback_postprocess_and_mock(
+    api: WebifConnection,
+    load_fixture: Callable[[str], str],
+) -> None:
+    """Default normalized=False mode stays 0.1.4-compatible with German names."""
+    hk1_html = load_fixture("info_hk1.html")
+    wp_html = load_fixture("info_wp.html")
+    wez_html = load_fixture("info_2wez.html")
+    stat_html = load_fixture("info_statistik.html")
+
+    assert api.normalized is False
+
+    async with respx.mock as router:
+        respx.get(
+            "http://10.10.1.225/settings_export.html",
+            params={"stack": _INFO_HEADER},
+        ).mock(return_value=httpx.Response(200, text=_DISCOVERY_HTML))
+        respx.get(url__regex=re.compile(r".*0C000C19.*")).mock(
+            return_value=httpx.Response(200, text=hk1_html),
+        )
+        respx.get(url__regex=re.compile(r".*0C000C22.*")).mock(
+            return_value=httpx.Response(200, text=wp_html),
+        )
+        respx.get(url__regex=re.compile(r".*0C000C23.*")).mock(
+            return_value=httpx.Response(200, text=wez_html),
+        )
+        respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(
+            return_value=httpx.Response(200, text=stat_html),
+        )
+        respx.get("http://10.10.1.225/settings_export.html").mock(
+            return_value=httpx.Response(200, text=_OVERVIEW_HTML),
+        )
+
+        # discover() returns raw German category keys in legacy mode.
+        discovered = await api.discover()
+        assert set(discovered) == {"Heizkreis1", "Waermepumpe", "2WEZ", "Statistik"}
+
+        # Selective update with German category and Heizkreis -> Heizkreis1 fallback.
+        selective = await api.update_all(["Statistik", "Heizkreis"])
+        assert set(selective) == {"Statistik", "Heizkreis"}
+        assert selective["Statistik"]["elektrische Energie Tag"] == "0.423"
+        assert api.get_value("Statistik", "elektrische Energie Tag") == "0.423"
+        assert selective["Heizkreis"]["Vorlaufsolltemperatur"] == "--"
+        assert api.get_value("Heizkreis", "Außentemperatur") == "11.5"
+
+        # update_all(None) fetches only discovered categories using German keys.
+        all_data = await api.update_all()
+        assert set(all_data) == {"Heizkreis1", "Waermepumpe", "2WEZ", "Statistik"}
+        assert all_data["Waermepumpe"]["Störmeldung"] == "--"
+        assert all(",None" not in str(call.request.url) for call in router.calls)
+
+    # Legacy mode rejects normalized English category names.
+    with pytest.raises(ValueError, match="Invalid category"):
+        await api.update_all(["statistics"])
+
+    # Mock mode returns German keys, preserves "--", and returns defensive copies.
+    mock_data = await api.update_all_mock(["Statistik", "Waermepumpe"])
+    assert set(mock_data) == {"Statistik", "Waermepumpe"}
+    assert mock_data["Waermepumpe"]["Störmeldung"] == "--"
+    assert mock_data["Statistik"]["elektrische Energie Tag"] == "1.882"
+    mock_data["Statistik"]["elektrische Energie Tag"] = "mutated"
+    assert api.get_value("Statistik", "elektrische Energie Tag") == "1.882"
+
+    # Incomplete page raises McuResourceError in legacy mode.
+    async with respx.mock:
+        respx.get(url__regex=re.compile(r".*0C000C27.*")).mock(
+            return_value=httpx.Response(200, text="<html>incomplete</html>"),
+        )
+        with pytest.raises(McuResourceError):
+            await api.update_all(["Statistik"])
+
+
+@pytest.mark.asyncio
+async def test_normalized_mode_heating_circuit_fallback(
+    normalized_api: WebifConnection,
+    load_fixture: Callable[[str], str],
+) -> None:
+    """Normalized mode also falls back from heating_circuit to Heizkreis1."""
+    hk1_html = load_fixture("info_hk1.html")
+    assert normalized_api.normalized is True
+
+    normalized_api._initialized = True  # noqa: SLF001
+    normalized_api._token = _STACK_ID  # noqa: SLF001
+    normalized_api._stack_codes = {"Heizkreis1": _HK1_CODE}  # noqa: SLF001
+
+    async with respx.mock:
+        respx.get(url__regex=re.compile(r".*0C000C19.*")).mock(
+            return_value=httpx.Response(200, text=hk1_html),
+        )
+        data = await normalized_api.update_all(["heating_circuit"])
+
+    assert set(data) == {"heating_circuit"}
+    assert data["heating_circuit"]["outside_temperature"] == "11.5"
+    assert data["heating_circuit"]["flow_target_temperature"] is None
+    assert normalized_api.get_value("heating_circuit", "outside_temperature") == "11.5"

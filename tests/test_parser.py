@@ -33,26 +33,28 @@ if TYPE_CHECKING:
 @pytest.mark.asyncio
 async def test_get_values_parsing(
     api: WebifConnection,
+    normalized_api: WebifConnection,
     load_fixture: Callable[[str], str],
     fixture_name: str,
     expected_count: int,
 ) -> None:
-    """Verify parser extracts expected key counts and strips units across fixtures."""
+    """Verify parser extracts expected key counts and strips units in both modes."""
     html_content = load_fixture(fixture_name)
     soup = BeautifulSoup(html_content, "html.parser")
 
     cols = soup.find_all("div", class_="col-3")
     assert len(cols) >= MIN_DATA_COLUMNS
 
-    values = api._get_values(cols[2])  # noqa: SLF001
+    for conn in (api, normalized_api):
+        values = conn._get_values(cols[2])  # noqa: SLF001
 
-    assert len(values) == expected_count
-    for val in values.values():
-        if val is not None:
-            assert not any(
-                val.endswith(unit)
-                for unit in ("°C", "KWh", "KW", "BAR", "m3/h", "rpm", "%")
-            )
+        assert len(values) == expected_count
+        for val in values.values():
+            if val is not None:
+                assert not any(
+                    val.endswith(unit)
+                    for unit in ("°C", "KWh", "KW", "BAR", "m3/h", "rpm", "%")
+                )
 
 
 @pytest.mark.parametrize(
@@ -81,14 +83,17 @@ def test_normalize_raw_value_suffix_stripping(
 ) -> None:
     """Only strip trailing measurement units from numeric prefixes and map '--'."""
     assert _normalize_raw_value(raw) == expected
+    expected_legacy = "--" if raw.strip() == "--" else expected
+    assert _normalize_raw_value(raw, keep_dash=True) == expected_legacy
 
 
 @pytest.mark.asyncio
 async def test_get_values_skips_unknown_keys_and_warns_once(
     api: WebifConnection,
+    normalized_api: WebifConnection,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Unknown keys are logged once and skipped without breaking sibling keys."""
+    """Normalized mode warns/skips unknown keys; legacy mode keeps raw German keys."""
     html = (
         "<div>"
         '<div class="nav-link browseobj">no heading</div>'
@@ -103,8 +108,8 @@ async def test_get_values_skips_unknown_keys_and_warns_once(
     assert div is not None
 
     with caplog.at_level(logging.WARNING):
-        first = api._get_values(div)  # noqa: SLF001
-        second = api._get_values(div)  # noqa: SLF001
+        first = normalized_api._get_values(div)  # noqa: SLF001
+        second = normalized_api._get_values(div)  # noqa: SLF001
 
     expected = {
         "outside_temperature": "11.5",
@@ -118,44 +123,81 @@ async def test_get_values_skips_unknown_keys_and_warns_once(
     ]
     assert len(unknown_warnings) == 1
 
+    legacy_values = api._get_values(div)  # noqa: SLF001
+    assert legacy_values == {
+        "Außentemperatur": "11.5",
+        "Unbekannter Sensor": "42",
+        "Vorlaufsolltemperatur": "--",
+        "Betrieb": "Modus Kühlen",
+    }
+
 
 @pytest.mark.asyncio
 async def test_dash_normalization_matches_between_live_and_mock(
     api: WebifConnection,
+    normalized_api: WebifConnection,
     load_fixture: Callable[[str], str],
 ) -> None:
-    """Live HTML parsing and mock updates normalize '--' identically to None."""
+    """Live HTML parsing and mock updates handle '--' consistently in both modes."""
     hk1_soup = BeautifulSoup(load_fixture("info_hk1.html"), "html.parser")
     wp_soup = BeautifulSoup(load_fixture("info_wp.html"), "html.parser")
 
-    live_hk1 = api._get_values(hk1_soup.find_all("div", class_="col-3")[2])  # noqa: SLF001
-    live_wp = api._get_values(wp_soup.find_all("div", class_="col-3")[2])  # noqa: SLF001
-    mock_data = await api.update_all_mock(["heating_circuit1", "heat_pump"])
+    live_hk1_norm = normalized_api._get_values(  # noqa: SLF001
+        hk1_soup.find_all("div", class_="col-3")[2],
+    )
+    live_wp_norm = normalized_api._get_values(  # noqa: SLF001
+        wp_soup.find_all("div", class_="col-3")[2],
+    )
+    mock_norm = await normalized_api.update_all_mock(["heating_circuit1", "heat_pump"])
 
-    assert live_hk1["flow_target_temperature"] is None
-    assert mock_data["heating_circuit1"]["flow_target_temperature"] is None
-    assert live_wp["fault_message"] is None
-    assert mock_data["heat_pump"]["fault_message"] is None
+    assert live_hk1_norm["flow_target_temperature"] is None
+    assert mock_norm["heating_circuit1"]["flow_target_temperature"] is None
+    assert live_wp_norm["fault_message"] is None
+    assert mock_norm["heat_pump"]["fault_message"] is None
+
+    live_hk1_legacy = api._get_values(  # noqa: SLF001
+        hk1_soup.find_all("div", class_="col-3")[2],
+    )
+    live_wp_legacy = api._get_values(  # noqa: SLF001
+        wp_soup.find_all("div", class_="col-3")[2],
+    )
+    mock_legacy = await api.update_all_mock(["Heizkreis1", "Waermepumpe"])
+
+    assert live_hk1_legacy["Vorlaufsolltemperatur"] == "--"
+    assert mock_legacy["Heizkreis1"]["Vorlaufsolltemperatur"] == "--"
+    assert live_wp_legacy["Störmeldung"] == "--"
+    assert mock_legacy["Waermepumpe"]["Störmeldung"] == "--"
 
 
 @pytest.mark.asyncio
 async def test_postprocess_values_sync_handles_none_and_aus(
     api: WebifConnection,
+    normalized_api: WebifConnection,
 ) -> None:
-    """Sync _postprocess_values converts 'Aus' and None/'--' request to '0'."""
-    api._values["Info"] = {  # noqa: SLF001
+    """Sync _postprocess_values normalizes 'Aus' and '--'/None in both modes."""
+    normalized_api._values["Info"] = {  # noqa: SLF001
         "heat_pump": {
             "actual_power": "Aus",
             "target_power": "Aus",
             "request": None,
         },
     }
+    normalized_api._postprocess_values()  # noqa: SLF001
+    assert normalized_api.get_value("heat_pump", "actual_power") == "0"
+    assert normalized_api.get_value("heat_pump", "target_power") == "0"
+    assert normalized_api.get_value("heat_pump", "request") == "0"
 
+    api._values["Info"] = {  # noqa: SLF001
+        "Waermepumpe": {
+            "Ist Leistung": "Aus",
+            "Soll Leistung": "Aus",
+            "Anforderung": "--",
+        },
+    }
     api._postprocess_values()  # noqa: SLF001
-
-    assert api.get_value("heat_pump", "actual_power") == "0"
-    assert api.get_value("heat_pump", "target_power") == "0"
-    assert api.get_value("heat_pump", "request") == "0"
+    assert api.get_value("Waermepumpe", "Ist Leistung") == "0"
+    assert api.get_value("Waermepumpe", "Soll Leistung") == "0"
+    assert api.get_value("Waermepumpe", "Anforderung") == "0"
 
 
 def test_denormalize_webif_category_roundtrip() -> None:
@@ -176,8 +218,8 @@ def test_denormalize_webif_category_roundtrip() -> None:
 
 @pytest.mark.asyncio
 async def test_normalize_values_raises_on_unknown_mock_key(
-    api: WebifConnection,
+    normalized_api: WebifConnection,
 ) -> None:
     """_normalize_values raises WeishauptWebifError for unknown mock keys."""
     with pytest.raises(WeishauptWebifError, match="Unknown WebIF key"):
-        api._normalize_values({"Unbekannter Schlüssel": "1"})  # noqa: SLF001
+        normalized_api._normalize_values({"Unbekannter Schlüssel": "1"})  # noqa: SLF001

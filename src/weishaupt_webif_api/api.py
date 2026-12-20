@@ -26,7 +26,6 @@ from .const import (
     TOKEN_HEX_RE,
     TOKEN_START,
     UNIT_SUFFIX_RE,
-    Info,
 )
 from .exceptions import (
     ConnectionTimeoutError,
@@ -52,11 +51,15 @@ _REVERSE_CATEGORY_MAP: dict[str, str] = {
 }
 
 
-def _normalize_raw_value(raw_value: str) -> str | None:
-    """Strip a trailing measurement unit from numeric strings and map '--' to None."""
+def _normalize_raw_value(
+    raw_value: str,
+    *,
+    keep_dash: bool = False,
+) -> str | None:
+    """Strip a trailing measurement unit from numeric strings and handle '--'."""
     cleaned = raw_value.strip()
     if cleaned == "--":
-        return None
+        return "--" if keep_dash else None
     match = UNIT_SUFFIX_RE.match(cleaned)
     return match.group(1) if match else cleaned
 
@@ -101,6 +104,7 @@ class WebifConnection:
         request_delay: float = 10.0,
         cooldown_delay: float = 15.0,
         storage_path: str | Path | None = None,
+        normalized: bool = False,
         stack_requests: bool = False,
         max_requests_per_update: int | None = DEFAULT_MAX_REQUESTS_PER_UPDATE,
         wait_on_cooldown: bool = True,
@@ -113,6 +117,10 @@ class WebifConnection:
         :param storage_path: Optional path for storing cookies and state files.
         :param request_delay: Breather delay between requests in seconds.
         :param cooldown_delay: Cooldown penalty after failure in seconds.
+        :param normalized: When ``False`` (default, 0.1.4-compatible), accept
+            and return raw German WebIF category/key names and preserve ``"--"``.
+            When ``True``, accept and return normalized English category/key
+            names and convert ``"--"`` to ``None``.
         :param stack_requests: Combine multiple small categories into one
             stacked HTTP request when supported by the device firmware.
         :param max_requests_per_update: Maximum HTTP wire sends (including
@@ -125,6 +133,7 @@ class WebifConnection:
         self._ip, self._base_url = self._normalize_host(ip)
         self._username = user
         self._password = password
+        self._normalized = normalized
         self._stack_requests = stack_requests
         self._max_requests_per_update = max_requests_per_update
         self._wait_on_cooldown = wait_on_cooldown
@@ -382,6 +391,11 @@ class WebifConnection:
     def requests_sent(self) -> int:
         """Return the number of wire HTTP requests sent in the last cycle."""
         return self._requests_sent
+
+    @property
+    def normalized(self) -> bool:
+        """Return whether normalized English category/key output is enabled."""
+        return self._normalized
 
     @property
     def wait_on_cooldown(self) -> bool:
@@ -819,9 +833,28 @@ class WebifConnection:
                 self._budget_active = False
 
             return {
-                normalize_webif_category(raw_category): code
+                self._from_raw_category(raw_category): code
                 for raw_category, code in self._stack_codes.items()
             }
+
+    def _to_raw_category(self, category: str) -> str:
+        """Convert a caller category name to the internal raw WebIF name."""
+        if self._normalized:
+            return denormalize_webif_category(category)
+        return category
+
+    def _from_raw_category(self, raw_category: str) -> str:
+        """Convert an internal raw WebIF category name to the caller format."""
+        if self._normalized:
+            return normalize_webif_category(raw_category)
+        return raw_category
+
+    def _resolve_stack_code(self, raw_category: str) -> str | None:
+        """Look up a category stack code with Heizkreis -> Heizkreis1 fallback."""
+        code = self._stack_codes.get(raw_category)
+        if code is None and raw_category == "Heizkreis":
+            return self._stack_codes.get("Heizkreis1")
+        return code
 
     async def _handle_failed_cycle(
         self,
@@ -847,20 +880,20 @@ class WebifConnection:
         msg = f"All requested WebIF categories failed: {requested}"
         raise McuResourceError(msg)
 
-    @staticmethod
-    def _build_batches(requested: list[str]) -> list[list[str]]:
+    def _build_batches(self, requested: list[str]) -> list[list[str]]:
         """Group requested categories into safe stacked batches.
 
-        ``heat_pump`` stays in its own single-category batch because it has
-        substantially more entries than other sections; remaining categories
+        The heat pump section stays in its own single-category batch because it
+        has substantially more entries than other sections; remaining categories
         are stacked together in caller order.
         """
-        other = [cat for cat in requested if cat != "heat_pump"]
+        hp_category = "heat_pump" if self._normalized else "Waermepumpe"
+        other = [cat for cat in requested if cat != hp_category]
         batches: list[list[str]] = []
         if other:
             batches.append(other)
-        if "heat_pump" in requested:
-            batches.append(["heat_pump"])
+        if hp_category in requested:
+            batches.append([hp_category])
         return batches
 
     async def _poll_requested(
@@ -956,7 +989,7 @@ class WebifConnection:
                     explicit_requested
                     if explicit_requested is not None
                     else [
-                        normalize_webif_category(raw_category)
+                        self._from_raw_category(raw_category)
                         for raw_category in self._stack_codes
                     ]
                 )
@@ -1018,9 +1051,9 @@ class WebifConnection:
         info_header: str,
     ) -> dict[str, str | None] | None:
         """Fetch and parse HTML data for a single WebIF category."""
-        raw_category = denormalize_webif_category(category)
+        raw_category = self._to_raw_category(category)
 
-        code = self._stack_codes.get(raw_category)
+        code = self._resolve_stack_code(raw_category)
         if code is None:
             _LOGGER.warning(
                 "No discovered stack code for '%s'; skipping request",
@@ -1097,8 +1130,8 @@ class WebifConnection:
         """Fetch and parse multiple categories in a single stacked WebIF request."""
         present: list[tuple[str, str, str]] = []
         for category in categories:
-            raw_category = denormalize_webif_category(category)
-            code = self._stack_codes.get(raw_category)
+            raw_category = self._to_raw_category(category)
+            code = self._resolve_stack_code(raw_category)
             if code is None:
                 _LOGGER.warning(
                     "No discovered stack code for '%s'; skipping in stacked request",
@@ -1191,21 +1224,24 @@ class WebifConnection:
         self._values.setdefault("Info", {})
 
         for category in requested:
-            raw_category = denormalize_webif_category(category)
+            raw_category = self._to_raw_category(category)
             raw_section_data = mock_data.get(raw_category, {})
             section_data = self._normalize_values(raw_section_data)
-            normalized_category = normalize_webif_category(raw_category)
-            self._values["Info"][normalized_category] = section_data
+            self._values["Info"][category] = section_data
 
         self._postprocess_values()
-        return {cat: dict(vals) for cat, vals in self._values["Info"].items()}
+        return {cat: dict(self._values["Info"][cat]) for cat in requested}
 
     def _validate_categories(
         self,
         categories: list[str] | None,
     ) -> list[str]:
-        """Validate requested normalized API categories."""
-        valid_categories = [normalize_webif_category(category) for category in Info]
+        """Validate requested category names for the active mode."""
+        valid_categories = (
+            list(WEBIF_CATEGORY_MAP.values())
+            if self._normalized
+            else list(WEBIF_CATEGORY_MAP.keys())
+        )
         requested = categories if categories is not None else valid_categories
         for category in requested:
             if category not in valid_categories:
@@ -1318,14 +1354,18 @@ class WebifConnection:
                 continue
 
             raw_key = h5_tag.text.strip()
-            key = WEBIF_KEY_MAP.get(raw_key)
-            if key is None:
-                if raw_key not in self._warned_unknown_keys:
-                    self._warned_unknown_keys.add(raw_key)
-                    _LOGGER.warning(
-                        "Unknown WebIF key %r in section; skipping", raw_key
-                    )
-                continue
+            if self._normalized:
+                key = WEBIF_KEY_MAP.get(raw_key)
+                if key is None:
+                    if raw_key not in self._warned_unknown_keys:
+                        self._warned_unknown_keys.add(raw_key)
+                        _LOGGER.warning(
+                            "Unknown WebIF key %r in section; skipping",
+                            raw_key,
+                        )
+                    continue
+            else:
+                key = raw_key
 
             raw_value = "".join(
                 item.find_all(
@@ -1333,7 +1373,10 @@ class WebifConnection:
                     recursive=False,
                 ),
             )
-            values[key] = _normalize_raw_value(raw_value)
+            values[key] = _normalize_raw_value(
+                raw_value,
+                keep_dash=not self._normalized,
+            )
 
         return values
 
@@ -1341,22 +1384,28 @@ class WebifConnection:
         self,
         values: dict[str, str],
     ) -> dict[str, str | None]:
-        """Normalize raw WebIF parameter names and values."""
+        """Normalize raw WebIF parameter names and values for the active mode."""
         result: dict[str, str | None] = {}
 
         for key, value in values.items():
-            try:
-                normalized_key = normalize_webif_key(key)
-            except WeishauptWebifError:
-                _LOGGER.exception("Unknown WebIF mock key: %r", key)
-                raise
+            if self._normalized:
+                try:
+                    target_key = normalize_webif_key(key)
+                except WeishauptWebifError:
+                    _LOGGER.exception("Unknown WebIF mock key: %r", key)
+                    raise
+            else:
+                target_key = key
 
-            result[normalized_key] = _normalize_raw_value(value)
+            result[target_key] = _normalize_raw_value(
+                value,
+                keep_dash=not self._normalized,
+            )
 
         return result
 
     def _postprocess_values(self) -> None:
-        """Safely clean up normalized values after fetching."""
+        """Safely clean up parsed values after fetching."""
         _LOGGER.debug(
             "Starting post processing of values",
         )
@@ -1366,42 +1415,60 @@ class WebifConnection:
             {},
         )
 
-        wp_info = info.get("heat_pump")
+        if self._normalized:
+            hp_category = "heat_pump"
+            actual_key = "actual_power"
+            target_key = "target_power"
+            request_key = "request"
+        else:
+            hp_category = "Waermepumpe"
+            actual_key = "Ist Leistung"
+            target_key = "Soll Leistung"
+            request_key = "Anforderung"
+
+        wp_info = info.get(hp_category)
 
         if not wp_info:
             _LOGGER.debug(
-                "Category 'heat_pump' not available; skipping post-processing.",
+                "Category '%s' not available; skipping post-processing.",
+                hp_category,
             )
             return
 
-        if wp_info.get("actual_power") == "Aus":
+        if wp_info.get(actual_key) == "Aus":
             _LOGGER.debug(
-                "Setting actual_power to 0",
+                "Setting %s to 0",
+                actual_key,
             )
-            wp_info["actual_power"] = "0"
+            wp_info[actual_key] = "0"
 
-        if wp_info.get("target_power") == "Aus":
+        if wp_info.get(target_key) == "Aus":
             _LOGGER.debug(
-                "Setting target_power to 0",
+                "Setting %s to 0",
+                target_key,
             )
-            wp_info["target_power"] = "0"
+            wp_info[target_key] = "0"
 
-        if "request" in wp_info and wp_info["request"] in (None, "--"):
+        if request_key in wp_info and wp_info[request_key] in (None, "--"):
             _LOGGER.debug(
-                "Setting request to 0",
+                "Setting %s to 0",
+                request_key,
             )
-            wp_info["request"] = "0"
+            wp_info[request_key] = "0"
 
     def get_value(
         self,
         category: str,
         key: str,
     ) -> str | None:
-        """Return a value using normalized API category and key.
+        """Return a cached value for the given category and parameter key.
 
-        :param category: Normalized category, e.g. ``heat_pump``.
-        :param key: Normalized parameter key, e.g.
-            ``flow_temperature``.
+        Use raw German names (e.g. ``"Waermepumpe"``, ``"Vorlauftemperatur"``)
+        when ``normalized=False`` (default), or normalized English names
+        (e.g. ``"heat_pump"``, ``"flow_temperature"``) when ``normalized=True``.
+
+        :param category: Category name for the active mode.
+        :param key: Parameter key for the active mode.
         :return: The stored value, or ``None`` if unavailable.
         """
         return (
