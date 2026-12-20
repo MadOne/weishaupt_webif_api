@@ -4,7 +4,10 @@ import asyncio
 import importlib
 import importlib.metadata
 import json
+import logging
+import os
 import re
+import stat
 import time
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
@@ -1316,3 +1319,174 @@ async def test_login_replay_counts_against_request_budget(tmp_path: Path) -> Non
     assert result["heat_pump"]["flow_temperature"] == "35"
     assert sent == ["GET", "POST", "GET", "GET"]
     assert conn.requests_sent == 4  # noqa: PLR2004
+
+
+@pytest.mark.parametrize(
+    ("raw_ip", "expected_ip", "expected_base_url"),
+    [
+        ("192.168.1.50", "192.168.1.50", "http://192.168.1.50"),
+        ("  192.168.1.50/  ", "192.168.1.50", "http://192.168.1.50"),
+        ("http://192.168.1.50/", "192.168.1.50", "http://192.168.1.50"),
+        ("HTTPS://heatpump.local/", "heatpump.local", "https://heatpump.local"),
+    ],
+)
+def test_normalize_host_and_init_log(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    raw_ip: str,
+    expected_ip: str,
+    expected_base_url: str,
+) -> None:
+    """Normalize IP/scheme input and log the normalized target URL."""
+    with caplog.at_level(logging.DEBUG, logger="weishaupt_webif_api.api"):
+        conn = WebifConnection(raw_ip, "user", "pass", storage_path=tmp_path)
+
+    assert conn._ip == expected_ip  # noqa: SLF001
+    assert conn._base_url == expected_base_url  # noqa: SLF001
+    assert f"WebIF connection initialized for {expected_base_url}" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_corrupt_cookie_jar_clears_and_proceeds(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Corrupt lwp_cookies.txt triggers a warning, clears jar, and continues."""
+    cookie_file = tmp_path / "lwp_cookies.txt"
+    cookie_file.write_text("not a valid LWP cookie file\n", encoding="utf-8")
+
+    async with WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        storage_path=tmp_path,
+    ) as conn:
+        with caplog.at_level(logging.WARNING, logger="weishaupt_webif_api.api"):
+            client = await conn._get_client()  # noqa: SLF001
+
+        assert client is not None
+        assert len(conn._cookie_jar) == 0  # noqa: SLF001
+        assert "Failed to load cookie jar" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_do_request_http_error_sets_cooldown_and_saves_state(
+    tmp_path: Path,
+) -> None:
+    """Non-timeout httpx.HTTPError sets cooldown, persists state, and wraps error."""
+    async with WebifConnection(
+        "10.10.1.225",
+        "user",
+        "pass",
+        request_delay=0.0,
+        cooldown_delay=20.0,
+        storage_path=tmp_path,
+    ) as conn:
+        async with respx.mock:
+            respx.get("http://10.10.1.225/settings_export.html").mock(
+                side_effect=httpx.RemoteProtocolError("incomplete chunked read"),
+            )
+            with pytest.raises(WeishauptWebifError, match="HTTP error"):
+                await conn._request("GET", "/settings_export.html")  # noqa: SLF001
+
+        assert conn._last_request_time is not None  # noqa: SLF001
+        assert conn._cooldown_until > time.monotonic()  # noqa: SLF001
+        saved = json.loads((tmp_path / "lwp_state.json").read_text(encoding="utf-8"))
+        assert saved["cooldown_expiry"] > time.time()
+
+
+@pytest.mark.asyncio
+async def test_discover_stack_codes_non_200_and_query_param_parsing(
+    api: WebifConnection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Non-200 discovery returns {} and urlparse/parse_qs handles edge links."""
+    api._token = _STACK_ID  # noqa: SLF001
+
+    async with respx.mock:
+        respx.get(
+            "http://10.10.1.225/settings_export.html",
+            params={"stack": _INFO_HEADER},
+        ).mock(return_value=httpx.Response(503, text="busy"))
+        with caplog.at_level(logging.WARNING, logger="weishaupt_webif_api.api"):
+            assert await api._discover_stack_codes() == {}  # noqa: SLF001
+        assert "HTTP 503" in caplog.text
+
+    overview_html = (
+        "<html>"
+        '<a href="/settings_export.html">NoStackParam</a>'
+        f'<a href="/settings_export.html?foo=1&stack={_INFO_HEADER},{_STAT_CODE}">'
+        "Ok</a>"
+        "</html>"
+    )
+    discovery_html = (
+        "<html>"
+        f'<a href="/settings_export.html?stack={_INFO_HEADER},{_STAT_CODE}&extra=1">'
+        "<h5>Statistik</h5></a>"
+        "</html>"
+    )
+    async with respx.mock:
+        respx.get(
+            "http://10.10.1.225/settings_export.html",
+            params={"stack": _INFO_HEADER},
+        ).mock(return_value=httpx.Response(200, text=discovery_html))
+        respx.get("http://10.10.1.225/settings_export.html").mock(
+            return_value=httpx.Response(200, text=overview_html),
+        )
+        assert await api._autodetect_token() == _STACK_ID  # noqa: SLF001
+        assert await api._discover_stack_codes() == {  # noqa: SLF001
+            "Statistik": _STAT_CODE,
+        }
+
+
+@pytest.mark.asyncio
+async def test_login_cookie_permissions_and_save_oserror_tolerance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Login restricts cookie file mode to 0o600 and survives cookie save OSError."""
+    async with (
+        WebifConnection(
+            "10.10.1.225",
+            "user",
+            "pass",
+            request_delay=0.0,
+            storage_path=tmp_path,
+        ) as conn,
+        respx.mock,
+    ):
+        respx.post("http://10.10.1.225/login.html").mock(
+            return_value=httpx.Response(303, headers={"Location": "/home.html"}),
+        )
+        respx.get("http://10.10.1.225/home.html").mock(
+            return_value=httpx.Response(200, text="Home"),
+        )
+
+        await conn._login()  # noqa: SLF001
+
+        cookie_file = tmp_path / "lwp_cookies.txt"
+        assert cookie_file.exists()
+        if os.name == "posix":
+            expected_mode = stat.S_IRUSR | stat.S_IWUSR
+            assert stat.S_IMODE(cookie_file.stat().st_mode) == expected_mode
+
+        def fail_save(*_args: object, **_kwargs: object) -> None:
+            msg = "read-only filesystem"
+            raise OSError(msg)
+
+        monkeypatch.setattr(conn._cookie_jar, "save", fail_save)  # noqa: SLF001
+        with caplog.at_level(logging.WARNING, logger="weishaupt_webif_api.api"):
+            await conn._login()  # noqa: SLF001
+
+        assert "Failed to save WebIF session cookies" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_handle_expired_session_rejects_login_query_url(
+    api: WebifConnection,
+) -> None:
+    """Any URL containing login.html raises SessionExpiredError immediately."""
+    with pytest.raises(SessionExpiredError, match="Redirected to login"):
+        await api._handle_expired_session("GET", "/login.html?retry=1")  # noqa: SLF001

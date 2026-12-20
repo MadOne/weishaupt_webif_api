@@ -3,11 +3,13 @@
 import asyncio
 import json
 import logging
+import os
 import tempfile
 import time
-from http.cookiejar import LWPCookieJar
+from http.cookiejar import LoadError, LWPCookieJar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, Self, TypedDict, cast
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -115,7 +117,7 @@ class WebifConnection:
             redirects, login, and retry) allowed per ``update_all()`` or
             ``discover()`` cycle, or ``None`` for unlimited.
         """
-        self._ip = ip
+        self._ip, self._base_url = self._normalize_host(ip)
         self._username = user
         self._password = password
         self._stack_requests = stack_requests
@@ -126,7 +128,7 @@ class WebifConnection:
         self._stack_codes: dict[str, str] = {}
         self._consecutive_integrity_failures = 0
         self._warned_unknown_keys: set[str] = set()
-        _LOGGER.debug("WebIF connection initialized with token")
+        _LOGGER.debug("WebIF connection initialized for %s", self._base_url)
         self._storage_path = Path(storage_path) if storage_path else Path.cwd()
 
         self._state_file = self._storage_path / "lwp_state.json"
@@ -135,7 +137,6 @@ class WebifConnection:
         self._cooldown_delay = cooldown_delay
         self._last_request_time: float | None = None
         self._cooldown_until = 0.0
-        self._base_url = f"http://{self._ip}"
         self._values: dict[str, dict[str, dict[str, str | None]]] = {}
         self._initialized = False
         self._stats: CommunicationStats = {
@@ -160,6 +161,19 @@ class WebifConnection:
 
         self._cookie_file = self._storage_path / "lwp_cookies.txt"
         self._cookie_jar = LWPCookieJar(filename=str(self._cookie_file))
+
+    @staticmethod
+    def _normalize_host(ip: str) -> tuple[str, str]:
+        """Normalize host/URL input into ``(host, base_url)``."""
+        cleaned = ip.strip().rstrip("/")
+        lower = cleaned.lower()
+        if lower.startswith("https://"):
+            host = cleaned[8:].rstrip("/")
+            return host, f"https://{host}"
+        if lower.startswith("http://"):
+            host = cleaned[7:].rstrip("/")
+            return host, f"http://{host}"
+        return cleaned, f"http://{cleaned}"
 
     async def _load_state(self) -> None:
         """Load persisted timers and stack codes from the state file."""
@@ -244,6 +258,12 @@ class WebifConnection:
                 )
             except FileNotFoundError:
                 _LOGGER.debug("Starting with empty cookie jar.")
+            except (LoadError, OSError) as err:
+                _LOGGER.warning(
+                    "Failed to load cookie jar (%s); starting with a fresh session.",
+                    err,
+                )
+                self._cookie_jar.clear()
 
             self._cookies_loaded = True
 
@@ -418,6 +438,41 @@ class WebifConnection:
         """Return True when the response indicates an unauthenticated session."""
         return "login.html" in str(response.url) or 'name="pass"' in response.text
 
+    @staticmethod
+    def _format_timeout_message(err: httpx.TimeoutException, url: str) -> str:
+        """Return a human-readable message for an httpx timeout exception."""
+        if isinstance(err, httpx.ConnectTimeout):
+            return f"Connect timeout to {url}"
+        if isinstance(err, httpx.ReadTimeout):
+            return f"Read timeout from {url}"
+        return f"Request timeout for {url}"
+
+    async def _record_request_failure(self, *, is_timeout: bool = False) -> None:
+        """Update timers, cooldown, and timeout stats after a transport failure."""
+        if is_timeout:
+            self._stats["timeouts"] += 1
+        self._last_request_time = time.monotonic()
+        self._cooldown_until = self._last_request_time + self._cooldown_delay
+        await self._save_state()
+
+    async def _save_cookies(self) -> None:
+        """Persist session cookies and restrict file permissions on POSIX."""
+        if self._client and isinstance(self._client.cookies.jar, LWPCookieJar):
+            jar = self._client.cookies.jar
+
+            def _write() -> None:
+                jar.save(ignore_discard=True, ignore_expires=True)
+                if os.name == "posix":
+                    self._cookie_file.chmod(0o600)
+
+            try:
+                await asyncio.to_thread(_write)
+            except OSError as err:
+                _LOGGER.warning(
+                    "Failed to save WebIF session cookies: %s",
+                    err,
+                )
+
     async def _do_request(
         self,
         method: str,
@@ -441,25 +496,17 @@ class WebifConnection:
             )
 
         except httpx.TimeoutException as err:
-            self._stats["timeouts"] += 1
-            self._last_request_time = time.monotonic()
-            self._cooldown_until = self._last_request_time + self._cooldown_delay
-            await self._save_state()
-
-            if isinstance(err, httpx.ConnectTimeout):
-                msg = f"Connect timeout to {url}"
-            elif isinstance(err, httpx.ReadTimeout):
-                msg = f"Read timeout from {url}"
-            else:
-                msg = f"Request timeout for {url}"
+            await self._record_request_failure(is_timeout=True)
+            msg = self._format_timeout_message(err, url)
             raise ConnectionTimeoutError(msg) from err
 
-        except httpx.ConnectError as err:
-            self._last_request_time = time.monotonic()
-            self._cooldown_until = self._last_request_time + self._cooldown_delay
-            await self._save_state()
-
-            msg = f"Connection refused at {url}"
+        except httpx.HTTPError as err:
+            await self._record_request_failure()
+            msg = (
+                f"Connection refused at {url}"
+                if isinstance(err, httpx.ConnectError)
+                else f"HTTP error for {url}: {err}"
+            )
             raise WeishauptWebifError(msg) from err
 
         except Exception as err:
@@ -509,7 +556,7 @@ class WebifConnection:
         **kwargs: Any,  # noqa: ANN401
     ) -> httpx.Response:
         """Handle re-authentication when session expires."""
-        if url == "/login.html":
+        if "login.html" in url:
             msg = "Authentication failed: Redirected to login."
             raise SessionExpiredError(msg)
 
@@ -559,19 +606,12 @@ class WebifConnection:
             await self._save_state()
 
         except httpx.TimeoutException as err:
-            self._stats["timeouts"] += 1
-            self._last_request_time = time.monotonic()
-            self._cooldown_until = self._last_request_time + self._cooldown_delay
-            await self._save_state()
-
+            await self._record_request_failure(is_timeout=True)
             msg = "Timeout during login"
             raise ConnectionTimeoutError(msg) from err
 
         except httpx.ConnectError as err:
-            self._last_request_time = time.monotonic()
-            self._cooldown_until = self._last_request_time + self._cooldown_delay
-            await self._save_state()
-
+            await self._record_request_failure()
             msg = f"Connection error during login: {err}"
             raise WeishauptWebifError(msg) from err
 
@@ -592,16 +632,7 @@ class WebifConnection:
         if "home.html" in final_url:
             self._stats["successes"] += 1
             _LOGGER.info("Successful Login!")
-
-            if self._client and isinstance(
-                self._client.cookies.jar,
-                LWPCookieJar,
-            ):
-                await asyncio.to_thread(
-                    self._client.cookies.jar.save,
-                    ignore_discard=True,
-                    ignore_expires=True,
-                )
+            await self._save_cookies()
 
         else:
             msg = "Login failed: Unexpected response."
@@ -623,18 +654,22 @@ class WebifConnection:
             return None
 
         soup = BeautifulSoup(
-            markup=response.text,
-            features="html.parser",
+            response.content,
+            "html.parser",
         )
 
         for link in _find_tags(soup, "a"):
             href = str(link.get("href", ""))
+            parsed = urlparse(href)
 
-            if "settings_export.html?stack=" not in href:
+            if not parsed.path.endswith("settings_export.html"):
                 continue
 
-            raw_stack = href.split("stack=", 1)[-1].strip()
-            stack = raw_stack.split("&", 1)[0].split(",", 1)[0].strip()
+            stack_values = parse_qs(parsed.query).get("stack")
+            if not stack_values:
+                continue
+
+            stack = stack_values[0].split(",", 1)[0].strip()
 
             if len(stack) >= MIN_STACK_LENGTH:
                 token = stack[TOKEN_START:TOKEN_END]
@@ -669,9 +704,16 @@ class WebifConnection:
             f"/settings_export.html?stack={info_header}",
         )
 
+        if response.status_code != HTTP_OK:
+            _LOGGER.warning(
+                "WebIF returned HTTP %s while discovering stack codes",
+                response.status_code,
+            )
+            return {}
+
         soup = BeautifulSoup(
-            markup=response.text,
-            features="html.parser",
+            response.content,
+            "html.parser",
         )
 
         codes: dict[str, str] = {}
@@ -679,8 +721,9 @@ class WebifConnection:
         for link in _find_tags(soup, "a"):
             h5 = link.find("h5")
             href = str(link.get("href", ""))
+            stack_values = parse_qs(urlparse(href).query).get("stack")
 
-            if h5 is None or "stack=" not in href or "," not in href:
+            if h5 is None or not stack_values or "," not in stack_values[0]:
                 continue
 
             category = NAV_LABEL_TO_CATEGORY.get(
@@ -690,10 +733,7 @@ class WebifConnection:
             if category is None:
                 continue
 
-            codes[category] = href.rsplit(
-                ",",
-                maxsplit=1,
-            )[-1].strip()
+            codes[category] = stack_values[0].rsplit(",", maxsplit=1)[-1].strip()
 
         _LOGGER.debug(
             "Discovered WebIF stack codes (token '%s'): %s",
@@ -975,8 +1015,8 @@ class WebifConnection:
             return None
 
         soup = BeautifulSoup(
-            markup=response.text,
-            features="html.parser",
+            response.content,
+            "html.parser",
         )
 
         cols = _find_tags(soup, "div", class_="col-3")
@@ -1060,7 +1100,7 @@ class WebifConnection:
             )
             return {}
 
-        soup = BeautifulSoup(markup=response.text, features="html.parser")
+        soup = BeautifulSoup(response.content, "html.parser")
         cols = _find_tags(soup, "div", class_="col-3")
         required_cols = (MIN_DATA_COLUMNS - 1) + len(present)
 
